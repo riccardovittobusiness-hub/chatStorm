@@ -396,6 +396,7 @@ export class ChatPanel {
     if (chatId !== this.chatId) return;
     if (!this.live) this.startLive(chatId, '');
     const l = this.live;
+    if (l.thinking) { l.thinking = null; this.paintSteps(); }          // arriva la risposta: il "sta pensando" sparisce
     if (len - d.length === l.text.length) { l.text += d; this.paintLive(); }
     else if (len > l.text.length && !this.resyncing) {      // persi dei pezzi: riprendo il testo dal server
       this.resyncing = true;
