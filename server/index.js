@@ -13,6 +13,8 @@ import { checkUpdate } from './update.js';
 import * as ai from './ai.js';
 import { generateImage } from './images.js';
 import * as portable from './portable.js';
+import * as task from './task.js';
+import { homedir } from 'node:os';
 
 const PORT = Number(process.env.PORT || 4317);
 const STARTED = Date.now();
@@ -103,7 +105,8 @@ const route = (method, pattern, handler) => {
 };
 
 const VERSION = process.env.CHATSTORM_VERSION || '';           // la passa l'app; vuota in sviluppo
-route('GET', '/api/status', () => ({ mock: MOCK, started: STARTED, version: VERSION, windows: clients.size, settings: maskSettings(db.getSettings()) }));
+route('GET', '/api/status', () => ({ mock: MOCK, started: STARTED, version: VERSION, windows: clients.size, home: homedir(),
+  platform: process.platform, settings: maskSettings(db.getSettings()) }));
 route('GET', '/api/update', () => (MOCK ? { current: VERSION, latest: null } : checkUpdate(VERSION)));
 route('GET', '/api/licenses', () => {
   const read = (f) => { try { return readFileSync(new URL(`../${f}`, import.meta.url), 'utf8'); } catch { return ''; } };
@@ -153,7 +156,9 @@ route('GET', '/api/chats', () => db.listChats());
 route('GET', '/api/chats/:id', ({ id }) => {
   const chat = db.getChatPublic(id);
   if (!chat) throw Object.assign(new Error('Chat non trovata'), { status: 404 });
-  return { ...chat, messages: db.getMessages(id), busy: running.has(id), partial: running.get(id)?.acc || '' };
+  const job = running.get(id);
+  return { ...chat, messages: db.getMessages(id), busy: !!job, partial: job?.acc || '', steps: job ? [...job.steps.values()] : [],
+    task_root: task.taskRoot(db.getSettings()) };
 });
 route('POST', '/api/chats', async ({ body }) => {
   // Nuova chat semplice, "dirama" (forkOf) o "unisci" (mergeItems + boardId)
@@ -190,9 +195,29 @@ route('PATCH', '/api/chats/:id', ({ id, body }) => {
   if (body.use_neighbor_context !== undefined) patch.use_neighbor_context = body.use_neighbor_context ? 1 : 0;
   if (['svg', 'image', 'badge', null].includes(body.icon_mode)) patch.icon_mode = body.icon_mode;
   if (body.badge !== undefined) patch.badge = body.badge ? JSON.stringify(body.badge).slice(0, 400) : null;
+  // Modalità Esegui e cartella di lavoro: non si cambiano mentre la chat sta lavorando
+  if (body.mode !== undefined || body.work_dir !== undefined) {
+    if (running.has(id)) throw Object.assign(new Error('Aspetta che la chat finisca il lavoro in corso'), { status: 409 });
+    if (body.mode !== undefined) patch.mode = body.mode === 'task' ? 'task' : 'chat';
+    if (body.work_dir !== undefined) patch.work_dir = body.work_dir ? task.checkWorkDir(body.work_dir) : null;
+  }
   const chat = db.updateChat(id, patch);
   chatUpdated(chat);
   return chat;
+});
+// File della cartella di lavoro di un task, e apertura con l'app predefinita del Mac o nel Finder
+function workDirOf(id) {
+  const chat = db.getChat(id);
+  if (!chat) throw Object.assign(new Error('Chat non trovata'), { status: 404 });
+  return chat.work_dir;
+}
+route('GET', '/api/chats/:id/files', ({ id }) => { const dir = workDirOf(id); return { dir, files: dir ? task.listFiles(dir) : [] }; });
+route('POST', '/api/chats/:id/open', ({ id, body }) => {
+  const dir = workDirOf(id);
+  const abs = dir && task.insideDir(dir, body.path || '');
+  if (!abs) throw Object.assign(new Error('File non trovato nella cartella del task'), { status: 404 });
+  task.openPath(abs, !!body.reveal);
+  return { ok: true };
 });
 route('POST', '/api/chats/:id/stop', ({ id }) => { running.get(id)?.ctrl.abort(); return { ok: true }; });
 route('GET', '/api/busy', () => [...running.keys()]);
@@ -221,7 +246,7 @@ route('POST', '/api/ai/synthesis', async ({ body }) => ({ markdown: await ai.syn
 
 // ---------- Messaggio in streaming ----------
 // Le risposte continuano anche se il pannello si chiude o si cambia chat: si fermano solo con /stop.
-const running = new Map();   // chatId -> { ctrl, acc }
+const running = new Map();   // chatId -> { ctrl, acc, steps }
 const setBusy = (chatId, busy) => broadcast('chat-busy', { chatId, busy });
 
 async function handleMessage(req, res, chatId) {
@@ -236,30 +261,47 @@ async function handleMessage(req, res, chatId) {
   let clientGone = false;
   res.on('close', () => { clientGone = true; });
   const emit = (type, data) => { if (!clientGone) res.write(`data: ${JSON.stringify({ type, data })}\n\n`); };
-  const job = { ctrl: new AbortController(), acc: '' };
+  const job = { ctrl: new AbortController(), acc: '', steps: new Map() };
   running.set(chatId, job);
   setBusy(chatId, true);
 
   db.addMessage(chatId, 'user', text);
   const s = db.getSettings();
   const extra = [chat.seed_context, chat.use_neighbor_context ? ai.neighborContext(chatId, body.boardId) : ''].filter(Boolean).join('\n\n');
+  // Modalità Esegui: cartella di lavoro (creata al primo messaggio) e fotografia dei file, per sapere poi cosa è stato prodotto
+  let dir = null, before = null;
+  const meta = () => {
+    // un comando ancora in corso quando il lavoro si ferma resta "interrotto", non "in corso" per sempre
+    const steps = [...job.steps.values()].filter(st => st.kind !== 'think').slice(-200)
+      .map(st => (st.status === 'in_progress' ? { ...st, status: 'stopped' } : st));
+    const files = dir && before ? task.changedFiles(dir, before) : [];
+    return steps.length || files.length ? { steps, files } : null;
+  };
   try {
+    if (chat.mode === 'task') {
+      dir = task.ensureWorkDir(chat, text, s);
+      if (dir !== chat.work_dir) chatUpdated(db.updateChat(chatId, { work_dir: dir }));
+      before = task.snapshot(dir);
+    }
     const out = await streamChat({
       prompt: text, sessionId: chat.sdk_session_id,
       extraSystem: extra, settings: s, signal: job.ctrl.signal,
+      task: dir ? { dir } : null, wasTask: !!chat.work_dir,
       onDelta: (d) => { job.acc += d; emit('delta', d); broadcast('chat-delta', { chatId, d, len: job.acc.length }); },
+      onStep: (step) => { job.steps.set(step.id, step); broadcast('chat-step', { chatId, step }); },
     });
     if (job.ctrl.signal.aborted) throw new Error('Interrotto');
     const reply = out.text || job.acc;
-    db.addMessage(chatId, 'assistant', reply || '(nessuna risposta)');
+    db.addMessage(chatId, 'assistant', reply || '(nessuna risposta)', 0, meta());
     if (out.sessionId) db.updateChat(chatId, { sdk_session_id: out.sessionId, fork_from_session: null });
     emit('done', db.getChatPublic(chatId));
     chatUpdated(db.getChatPublic(chatId));
     afterReply(chatId);
   } catch (e) {
     const stopped = job.ctrl.signal.aborted;
-    if (job.acc) db.addMessage(chatId, 'assistant', job.acc + (db.getSettings().uiLang === 'en' ? '\n\n_(stopped)_' : '\n\n_(interrotto)_'));
-    else if (!stopped) db.addMessage(chatId, 'assistant', `_(Errore: ${String(e.message || e).slice(0, 300)})_`);
+    const m = meta();
+    if (job.acc || (stopped && m)) db.addMessage(chatId, 'assistant', job.acc + (db.getSettings().uiLang === 'en' ? '\n\n_(stopped)_' : '\n\n_(interrotto)_'), 0, m);
+    else if (!stopped) db.addMessage(chatId, 'assistant', `_(Errore: ${String(e.message || e).slice(0, 300)})_`, 0, m);
     emit('error', stopped ? 'Interrotto' : String(e.message || e));
     chatUpdated(db.getChatPublic(chatId));
   } finally {

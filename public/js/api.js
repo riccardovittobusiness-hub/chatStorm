@@ -33,6 +33,14 @@ export const api = {
   busy: () => req('GET', '/api/busy'),
   summarize: (id) => req('POST', `/api/chats/${id}/summarize`),
   icon: (id, refreshPrompt, mode) => req('POST', `/api/chats/${id}/icon`, { refreshPrompt, mode }),
+  files: (id) => req('GET', `/api/chats/${id}/files`),
+  openFile: (id, path = '', reveal = false) => req('POST', `/api/chats/${id}/open`, { path, reveal }),
+  /** Finestra del Mac per scegliere una cartella (la apre l'app). Fuori dall'app restituisce undefined. */
+  async chooseFolder(from, lang) {
+    const res = await fetch(`/__app/choose-folder?${new URLSearchParams({ from: from || '', lang: lang || 'it' })}`).catch(() => null);
+    if (!res?.ok) return undefined;
+    return (await res.json()).path || null;
+  },
 
   loginState: () => req('GET', '/api/codex/login'),
   loginStart: () => req('POST', '/api/codex/login'),

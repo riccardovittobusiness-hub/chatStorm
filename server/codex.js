@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { DATA_DIR } from './db.js';
+import { nodeShimDir } from './task.js';
 
 // Modelli disponibili in Codex con l'accesso ChatGPT (dal 14 ottobre 2026 gpt-5.5 è sostituito dalla famiglia 5.6)
 export const CODEX_MODELS = [
@@ -35,6 +36,8 @@ function cleanEnv() {
   delete env.OPENAI_API_KEY;            // usa il login ChatGPT (abbonamento), non una API key a consumo
   delete env.CODEX_API_KEY;
   delete env.ELECTRON_RUN_AS_NODE;      // riguarda solo il motore, non i programmi che avvia
+  const shim = nodeShimDir();           // "node" per gli script dei task, anche se sul Mac Node non è installato
+  if (shim) env.PATH = [shim, env.PATH].filter(Boolean).join(':');
   return env;
 }
 
@@ -80,10 +83,55 @@ async function loadSdk() {
 function client(Codex) {
   return new Codex({ env: cleanEnv() });
 }
-function threadOptions(settings) {
-  const o = { workingDirectory: WORKDIR, skipGitRepoCheck: true, sandboxMode: 'read-only', networkAccessEnabled: settings.webTools === 'true' };
+/**
+ * Brainstorming: cartella vuota in sola lettura. Esegui (task): la cartella di lavoro della chat, dove Codex può
+ * scrivere; fuori da lì la sandbox di macOS gli impedisce di modificare file. Internet per i comandi solo se attivato.
+ */
+function threadOptions(settings, task = null) {
+  const webSearchMode = settings.webTools === 'true' ? 'live' : 'disabled';
+  const o = task
+    ? { workingDirectory: task.dir, skipGitRepoCheck: true, sandboxMode: 'workspace-write', approvalPolicy: 'never',
+        networkAccessEnabled: settings.taskNetwork === 'true', webSearchMode }
+    : { workingDirectory: WORKDIR, skipGitRepoCheck: true, sandboxMode: 'read-only', approvalPolicy: 'never', webSearchMode };
   if (settings.codexModel) o.model = settings.codexModel;
   return o;
+}
+
+// ---------- Passi del lavoro: gli eventi di Codex diventano righe leggibili nel pannello ----------
+const SHELL_WRAP = /^(?:\/bin\/|\/usr\/bin\/)?(?:ba|z)?sh\s+-l?c\s+(['"])([\s\S]*)\1$/;
+const tail = (s = '', n = 3000) => (s.length > n ? '…' + s.slice(-n) : s);
+function rel(dir, p = '') {
+  if (dir && p.startsWith(dir + '/')) return p.slice(dir.length + 1);
+  return p;
+}
+/** Trasforma un elemento di Codex in un passo per l'interfaccia (null se non va mostrato). */
+export function toStep(item, evType, dir) {
+  const id = item.id || `${item.type}-${Math.random().toString(36).slice(2)}`;
+  const done = evType === 'item.completed';
+  switch (item.type) {
+    case 'todo_list':
+      return { id, kind: 'plan', items: (item.items || []).map(i => ({ text: String(i.text || ''), done: !!i.completed })) };
+    case 'command_execution': {
+      const raw = String(item.command || '');
+      const m = raw.match(SHELL_WRAP);
+      return { id, kind: 'cmd', command: (m ? m[2] : raw).slice(0, 2000), status: item.status || (done ? 'completed' : 'in_progress'),
+        exit: item.exit_code ?? null, output: tail(item.aggregated_output || '') };
+    }
+    case 'file_change':
+      return { id, kind: 'edit', status: item.status || 'completed', changes: (item.changes || []).map(c => ({ path: rel(dir, String(c.path || '')), kind: c.kind })) };
+    case 'web_search':
+      return { id, kind: 'search', query: String(item.query || ''), status: done ? 'completed' : 'in_progress' };
+    case 'mcp_tool_call':
+      return { id, kind: 'tool', name: `${item.server || ''}.${item.tool || ''}`, status: item.status || (done ? 'completed' : 'in_progress'), error: item.error?.message || null };
+    case 'reasoning': {
+      const txt = String(item.text || '').trim();
+      const title = (txt.match(/\*\*([^*]+)\*\*/) || [])[1] || txt.split('\n')[0];
+      return title ? { id, kind: 'think', text: title.slice(0, 160) } : null;
+    }
+    case 'error':
+      return { id, kind: 'error', message: String(item.message || '').slice(0, 500) };
+    default: return null;
+  }
 }
 function friendly(e) {
   const m = String(e?.message || e);
@@ -95,13 +143,14 @@ function friendly(e) {
  * Chat in streaming con Codex. Le istruzioni di brainstorming vanno nel primo messaggio del thread,
  * il contesto dalla mappa davanti a ogni messaggio.
  */
-export async function codexStream({ prompt, threadId, system, extraSystem, onDelta, signal, settings }) {
+export async function codexStream({ prompt, threadId, system, turnSystem, extraSystem, onDelta, onStep, signal, settings, task }) {
   const { Codex } = await loadSdk();
   const codex = client(Codex);
-  const opts = threadOptions(settings);
+  const opts = threadOptions(settings, task);
   const thread = threadId ? codex.resumeThread(threadId, opts) : codex.startThread(opts);
   const parts = [];
   if (!threadId) parts.push(`<istruzioni>\n${system}\n</istruzioni>`);
+  if (turnSystem) parts.push(turnSystem);                 // regole della modalità (Esegui o brainstorming), a ogni messaggio
   if (extraSystem) parts.push(`<contesto_dalla_mappa>\n${extraSystem}\n</contesto_dalla_mappa>`);
   parts.push(prompt);
 
@@ -119,6 +168,9 @@ export async function codexStream({ prompt, threadId, system, extraSystem, onDel
         const base = prev ?? '';
         if (cur.length > base.length && cur.startsWith(base)) { const d = cur.slice(base.length); text += d; onDelta?.(d); }
         seen.set(id, cur);
+      } else if (/^item\./.test(ev.type) && ev.item) {
+        const step = toStep(ev.item, ev.type, task?.dir);
+        if (step) onStep?.(step);
       } else if (ev.type === 'turn.failed') throw new Error(ev.error?.message || 'Codex non è riuscito a rispondere');
       else if (ev.type === 'error') throw new Error(ev.message || 'Errore di Codex');
     }

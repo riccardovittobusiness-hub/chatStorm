@@ -86,10 +86,26 @@ async function ensureServer() {
   throw new Error(`Il motore non è partito. I dettagli sono in ${logFile}`);
 }
 
+/** Finestra del Mac per scegliere la cartella di lavoro di una chat in modalità Esegui. */
+async function chooseFolder(u) {
+  const en = u.searchParams.get('lang') === 'en';
+  const from = u.searchParams.get('from');
+  const r = await dialog.showOpenDialog(win, {
+    title: en ? 'Working folder' : 'Cartella di lavoro',
+    message: en ? 'Choose the folder where this chat can create and edit files' : 'Scegli la cartella in cui questa chat può creare e modificare file',
+    buttonLabel: en ? 'Use this folder' : 'Usa questa cartella',
+    defaultPath: from && fs.existsSync(from) ? from : path.join(HOME, 'Documents'),
+    properties: ['openDirectory', 'createDirectory'],
+  });
+  const picked = r.canceled ? null : (r.filePaths[0] || null);
+  return new Response(JSON.stringify({ path: picked }), { headers: { 'Content-Type': 'application/json' } });
+}
+
 const NO_BODY = new Set([101, 204, 205, 304]);
 /** Gira una richiesta della finestra (chatstorm://app/...) al motore sul socket, in streaming. */
 async function proxy(request) {
   const u = new globalThis.URL(request.url);
+  if (u.pathname === '/__app/choose-folder') return chooseFolder(u);     // questa la gestisce l'app, non il motore
   const body = ['GET', 'HEAD'].includes(request.method) ? null : Buffer.from(await request.arrayBuffer());
   const headers = Object.fromEntries(request.headers);
   headers.host = 'chatstorm';

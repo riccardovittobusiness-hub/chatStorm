@@ -71,6 +71,7 @@ export function exportMap({ name, items = [], edges = [] }, lang = 'it') {
     const entry = { id: c.id, title: c.title, summary: c.summary || '', keywords: c.keywords || '' };
     if (c.badge) { try { entry.badge = JSON.parse(c.badge); } catch {} }
     if (c.icon_mode === 'badge') entry.icon = 'badge';
+    if (c.mode === 'task') entry.mode = 'task';          // la cartella di lavoro resta su questo Mac: non va nel file
     else if (c.icon_path?.endsWith('.svg')) {
       try { entry.icon_svg = readFileSync(join(db.ICON_DIR, c.icon_path.split('/').pop()), 'utf8'); } catch {}
     }
@@ -107,7 +108,7 @@ export function importMap(data) {
   for (const chatId of new Set(srcItems.filter(i => i.type === 'chat').map(i => i.chatId))) {
     const src = srcChats.get(chatId);
     if (!src) continue;
-    const chat = db.createChat({ title: str(src.title, 120) || undefined });
+    const chat = db.createChat({ title: str(src.title, 120) || undefined, mode: src.mode === 'task' ? 'task' : 'chat' });
     const msgs = (Array.isArray(src.messages) ? src.messages : []).slice(0, LIMITS.messages)
       .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content);
     for (const m of msgs) db.addMessage(chat.id, m.role, m.content.slice(0, LIMITS.message));

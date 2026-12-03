@@ -59,6 +59,11 @@ const chatCols = new Set(db.prepare('PRAGMA table_info(chats)').all().map(c => c
 if (!chatCols.has('icon_mode')) db.exec('ALTER TABLE chats ADD COLUMN icon_mode TEXT');   // null | 'svg' | 'image' | 'badge'
 if (!chatCols.has('badge')) db.exec('ALTER TABLE chats ADD COLUMN badge TEXT');           // JSON: { kind, text, shape, color, style }
 if (!chatCols.has('provider')) db.exec("ALTER TABLE chats ADD COLUMN provider TEXT NOT NULL DEFAULT 'codex'");  // oggi sempre 'codex' (ChatGPT)
+// Modalità Esegui: la chat lavora davvero in una cartella (comandi, file, ricerche) invece di fare solo brainstorming
+if (!chatCols.has('mode')) db.exec("ALTER TABLE chats ADD COLUMN mode TEXT NOT NULL DEFAULT 'chat'");     // 'chat' | 'task'
+if (!chatCols.has('work_dir')) db.exec('ALTER TABLE chats ADD COLUMN work_dir TEXT');                     // cartella di lavoro (percorso assoluto)
+const msgCols = new Set(db.prepare('PRAGMA table_info(messages)').all().map(c => c.name));
+if (!msgCols.has('meta')) db.exec('ALTER TABLE messages ADD COLUMN meta TEXT');                           // JSON: { steps, files } dei task
 
 const now = () => Date.now();
 export const newId = () => randomUUID();
@@ -75,6 +80,8 @@ export const DEFAULT_SETTINGS = {
   autoIcon: 'true',                     // genera l'icona dopo il primo scambio
   resummarizeEvery: '6',                // aggiorna il riassunto ogni N messaggi
   webTools: 'true',                     // WebSearch/WebFetch nelle chat
+  taskRoot: '',                         // dove nascono le cartelle dei task; vuoto = ~/Documents/chatStorm
+  taskNetwork: 'false',                 // i comandi dei task possono usare internet (scaricare, installare)
   language: 'italiano',                 // lingua delle risposte (segue uiLang)
   uiLang: 'it',                         // lingua dell'interfaccia: 'it' | 'en'
 };
@@ -144,7 +151,7 @@ export function ensureDefaultBoard() {
 
 // ---------- Chat ----------
 const CHAT_FIELDS = `id, title, title_locked, summary, keywords, image_prompt, icon_path, icon_status, icon_error, icon_mode, badge, provider,
-  parent_chat_id, use_neighbor_context, msg_count, created_at, updated_at`;
+  parent_chat_id, use_neighbor_context, msg_count, mode, work_dir, created_at, updated_at`;
 
 export function listChats() {
   return db.prepare(`SELECT ${CHAT_FIELDS} FROM chats ORDER BY updated_at DESC`).all();
@@ -155,16 +162,16 @@ export function getChat(id) {
 export function getChatPublic(id) {
   return db.prepare(`SELECT ${CHAT_FIELDS} FROM chats WHERE id = ?`).get(id) || null;
 }
-export function createChat({ title, parentChatId, forkFromSession, seedContext, provider } = {}) {
+export function createChat({ title, parentChatId, forkFromSession, seedContext, provider, mode } = {}) {
   const id = newId();
-  db.prepare(`INSERT INTO chats(id, title, title_locked, parent_chat_id, fork_from_session, seed_context, provider, created_at, updated_at)
-              VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+  db.prepare(`INSERT INTO chats(id, title, title_locked, parent_chat_id, fork_from_session, seed_context, provider, mode, created_at, updated_at)
+              VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(id, title || tr('Nuova chat'), title ? 1 : 0, parentChatId || null, forkFromSession || null, seedContext || null,
-      'codex', now(), now());
+      'codex', mode === 'task' ? 'task' : 'chat', now(), now());
   return getChatPublic(id);
 }
 const UPDATABLE = new Set(['title', 'title_locked', 'summary', 'keywords', 'image_prompt', 'icon_path', 'icon_status', 'icon_error', 'icon_mode', 'badge', 'provider',
-  'sdk_session_id', 'fork_from_session', 'use_neighbor_context', 'msg_count', 'summarized_at_count', 'seed_context']);
+  'sdk_session_id', 'fork_from_session', 'use_neighbor_context', 'msg_count', 'summarized_at_count', 'seed_context', 'mode', 'work_dir']);
 export function updateChat(id, patch) {
   const keys = Object.keys(patch).filter(k => UPDATABLE.has(k));
   if (!keys.length) return getChatPublic(id);
@@ -208,14 +215,17 @@ export function orphanChatIds() {
 }
 
 // ---------- Messaggi ----------
+const parseMeta = (m) => { if (!m) return null; try { return JSON.parse(m); } catch { return null; } };
 export function getMessages(chatId) {
-  return db.prepare('SELECT id, role, content, inherited, created_at FROM messages WHERE chat_id = ? ORDER BY id').all(chatId);
+  return db.prepare('SELECT id, role, content, inherited, meta, created_at FROM messages WHERE chat_id = ? ORDER BY id').all(chatId)
+    .map(m => ({ ...m, meta: parseMeta(m.meta) }));
 }
-export function addMessage(chatId, role, content, inherited = 0) {
-  db.prepare('INSERT INTO messages(chat_id, role, content, inherited, created_at) VALUES(?, ?, ?, ?, ?)')
-    .run(chatId, role, content, inherited, now());
+/** meta: per le risposte dei task, { steps, files } (i passi eseguiti e i file prodotti). */
+export function addMessage(chatId, role, content, inherited = 0, meta = null) {
+  db.prepare('INSERT INTO messages(chat_id, role, content, inherited, meta, created_at) VALUES(?, ?, ?, ?, ?, ?)')
+    .run(chatId, role, content, inherited, meta ? JSON.stringify(meta) : null, now());
   if (!inherited) db.prepare('UPDATE chats SET msg_count = msg_count + 1, updated_at = ? WHERE id = ?').run(now(), chatId);
 }
 export function copyMessages(fromChatId, toChatId) {
-  for (const m of getMessages(fromChatId)) addMessage(toChatId, m.role, m.content, 1);
+  for (const m of getMessages(fromChatId)) addMessage(toChatId, m.role, m.content, 1, m.meta);
 }

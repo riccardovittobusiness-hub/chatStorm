@@ -1,11 +1,71 @@
 // Pannello laterale della chat: messaggi in streaming, riassunto, icona, diramazione.
+// In modalità Esegui mostra anche il lavoro dell'agente: piano, comandi, ricerche, file modificati e file prodotti.
 import { api } from './api.js';
 import { md } from './md.js';
 import { iconHTML } from './board.js';
 import { badgeOf, BADGE_COLORS, SHAPES, KINDS, initials } from './badge.js';
-import { t } from './i18n.js';
+import { t, tn, LANG } from './i18n.js';
 
 const $ = (id) => document.getElementById(id);
+const esc = (s = '') => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const fmtSize = (n = 0) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+
+// ---------- Passi del lavoro (modalità Esegui) ----------
+const STATUS = { completed: '<span class="st ok">✓</span>', failed: '<span class="st ko">✕</span>', in_progress: '<span class="st run"><i></i></span>', stopped: '<span class="st">–</span>' };
+const CHANGE = { add: 'Creato', update: 'Modificato', delete: 'Eliminato' };
+const ICON = {
+  search: '<svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.3" fill="none" stroke="currentColor" stroke-width="2"/><path d="m10.4 10.4 3.4 3.4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  edit: '<svg viewBox="0 0 16 16"><path d="M3 13l.9-3.4 7-7 2.5 2.5-7 7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>',
+  tool: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 1.8v2.4M8 11.8v2.4M1.8 8h2.4M11.8 8h2.4M3.6 3.6l1.7 1.7M10.7 10.7l1.7 1.7M3.6 12.4l1.7-1.7M10.7 5.3l1.7-1.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
+};
+function stepRow(s) {
+  const st = STATUS[s.status] || '';
+  if (s.kind === 'cmd') {
+    const cmd = String(s.command || ''), multi = cmd.includes('\n');
+    const out = s.output ? esc(s.output) : `<i>${t('Nessun output')}</i>`;
+    const exit = s.status === 'failed' && s.exit != null ? `<div class="exit">${t('Codice di uscita {n}', { n: s.exit })}</div>` : '';
+    return `<details class="act cmd ${esc(s.status)}" data-id="${esc(s.id)}"><summary><span class="ico">›_</span><code>${esc(cmd.split('\n')[0].slice(0, 160))}${multi ? ' …' : ''}</code>${st}</summary>`
+      + `<pre>${multi ? esc(cmd) + '\n\n' : ''}${out}</pre>${exit}</details>`;
+  }
+  if (s.kind === 'search') return `<div class="act search"><span class="ico">${ICON.search}</span><span class="tx">${t('Cerca sul web')}: ${esc(s.query)}</span>${st}</div>`;
+  if (s.kind === 'edit') {
+    const parts = (s.changes || []).map(c => c.kind === 'delete' ? `${t('Eliminato')} ${esc(c.path)}` : `${t(CHANGE[c.kind] || 'Modificato')} <a href="#" data-file="${esc(c.path)}">${esc(c.path)}</a>`);
+    return `<div class="act edit"><span class="ico">${ICON.edit}</span><span class="tx">${parts.join(', ')}</span>${st}</div>`;
+  }
+  if (s.kind === 'tool') return `<div class="act tool"><span class="ico">${ICON.tool}</span><span class="tx">${esc(s.name)}${s.error ? ' · ' + esc(s.error) : ''}</span>${st}</div>`;
+  if (s.kind === 'error') return `<div class="act error"><span class="ico">!</span><span class="tx">${esc(s.message)}</span></div>`;
+  return '';
+}
+function stepsHTML(steps, { live = false, thinking = null } = {}) {
+  const plan = steps.filter(s => s.kind === 'plan').pop();
+  const acts = steps.filter(s => s.kind !== 'plan' && s.kind !== 'think');
+  let h = '';
+  if (plan?.items?.length) {
+    const done = plan.items.filter(i => i.done).length;
+    const now = live ? plan.items.findIndex(i => !i.done) : -1;
+    h += `<div class="plan"><div class="plan-h">${t('Piano')}<small>${done}/${plan.items.length}</small></div><ol>`
+      + plan.items.map((i, k) => `<li class="${i.done ? 'done' : k === now ? 'now' : ''}">${esc(i.text)}</li>`).join('') + '</ol></div>';
+  }
+  if (acts.length) {
+    const failed = acts.filter(a => a.status === 'failed').length;
+    h += `<details class="acts"${live ? ' open' : ''}><summary>${tn(acts.length, '1 passo', '{n} passi')}`
+      + `${failed ? ` <span class="ko">· ${tn(failed, '1 non riuscito', '{n} non riusciti')}</span>` : ''}</summary>`
+      + `<div class="acts-list">${acts.map(stepRow).join('')}</div></details>`;
+  }
+  if (live && thinking) h += `<div class="thinking">${esc(thinking)}</div>`;
+  return h;
+}
+function filesHTML(files) {
+  if (!files?.length) return '';
+  return `<div class="files"><div class="files-h">${tn(files.length, '1 file prodotto', '{n} file prodotti')}</div>` + files.map(f => {
+    const name = f.path.split('/').pop();
+    const ext = name.includes('.') ? name.split('.').pop().slice(0, 4).toUpperCase() : '';
+    const where = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) + ' · ' : '';
+    return `<div class="file" data-file="${esc(f.path)}" title="${esc(f.path)}"><span class="ext">${esc(ext || '•')}</span>`
+      + `<span class="nm"><b>${esc(name)}</b><small>${esc(where)}${t(f.kind === 'update' ? 'modificato' : 'nuovo')} · ${fmtSize(f.size)}</small></span>`
+      + `<button type="button" data-open>${t('Apri')}</button><button type="button" class="ghost" data-reveal title="${t('Mostra nel Finder')}">Finder</button></div>`;
+  }).join('') + '</div>';
+}
 
 export class ChatPanel {
   constructor(o) {
@@ -25,6 +85,18 @@ export class ChatPanel {
     });
     $('cp-title').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
     $('cp-neighbors').onchange = (e) => api.updateChat(this.chatId, { use_neighbor_context: e.target.checked });
+    // Modalità: Brainstorm (ragiona) o Esegui (lavora in una cartella del Mac)
+    $('cp-mode').onclick = (e) => { const m = e.target.closest('[data-mode]')?.dataset.mode; if (m) this.setMode(m); };
+    $('cp-folder-open').onclick = () => this.openFolder();
+    $('cp-folder-change').onclick = () => this.changeFolder();
+    // file citati nei passi o prodotti dal task: clic per aprirli, "Finder" per mostrarli nella cartella
+    this.list.addEventListener('click', (e) => {
+      const f = e.target.closest('[data-file]');
+      if (!f || !this.chatId) return;
+      e.preventDefault();
+      api.openFile(this.chatId, f.dataset.file, !!e.target.closest('[data-reveal]'))
+        .catch(err => this.o.toast(t('Non riesco ad aprire il file: {msg}', { msg: err.message }), { error: true, ms: 6000 }));
+    });
     $('cp-info-toggle').onclick = () => { const hide = !$('cp-info').hidden; $('cp-info').hidden = hide; if (!hide) this.renderIconEditor(); };
     $('cp-fork').onclick = () => this.o.onFork(this.chatId);
     $('cp-delete').onclick = () => this.o.onDelete(this.chatId);
@@ -39,6 +111,50 @@ export class ChatPanel {
       try { const c = await api.summarize(this.chatId); this.o.chats.set(c.id, c); this.o.onChatUpdated(c); done(); }
       catch (e) { done(); this.o.toast(e.message, { error: true }); }
     };
+  }
+
+  // ---------- Modalità Esegui ----------
+  isTask(c = this.o.chats.get(this.chatId)) { return c?.mode === 'task'; }
+  pretty(p = '') { return this.home && p.startsWith(this.home) ? '~' + p.slice(this.home.length) : p; }
+  async setMode(mode) {
+    const c = this.o.chats.get(this.chatId);
+    if (!c || (c.mode || 'chat') === mode) return;
+    try {
+      await this.patch({ mode });
+      if (this.list.querySelector('.empty-chat')) this.renderMessages([]);
+      if (mode === 'task') this.o.toast(c.work_dir ? t('Modalità Esegui: lavoro in {dir}', { dir: this.pretty(c.work_dir) })
+        : t('Modalità Esegui: al primo messaggio creo una cartella in {dir}', { dir: this.pretty(this.taskRoot) }), { ms: 5000 });
+    } catch (e) { this.o.toast(e.message, { error: true, ms: 6000 }); }
+  }
+  async openFolder() {
+    const c = this.o.chats.get(this.chatId);
+    if (!c?.work_dir) return this.o.toast(t('La cartella nasce con il primo messaggio. Per usarne una tua premi Cambia.'), { ms: 5000 });
+    api.openFile(c.id, '', false).catch(e => this.o.toast(e.message, { error: true }));
+  }
+  async changeFolder() {
+    const c = this.o.chats.get(this.chatId); if (!c) return;
+    let p = await api.chooseFolder(c.work_dir || this.taskRoot, LANG);
+    if (p === undefined) p = window.prompt(t('Percorso della cartella in cui lavora questa chat'), c.work_dir || '');   // fuori dall'app
+    if (!p) return;
+    try {
+      await this.patch({ work_dir: p });
+      this.o.toast(t('Da ora questa chat lavora in {dir}', { dir: this.pretty(p) }), { ms: 4500 });
+    } catch (e) { this.o.toast(e.message, { error: true, ms: 7000 }); }
+  }
+  renderMode(c) {
+    const task = this.isTask(c);
+    document.querySelectorAll('#cp-mode [data-mode]').forEach(b => { const on = b.dataset.mode === (task ? 'task' : 'chat'); b.classList.toggle('on', on); b.setAttribute('aria-checked', on); });
+    this.el.classList.toggle('task', task);
+    $('cp-folder').hidden = !task;
+    if (task) {
+      const dir = c.work_dir;
+      $('cp-folder-name').textContent = dir ? dir.split('/').filter(Boolean).pop() : t('Nuova cartella in {dir}', { dir: this.pretty(this.taskRoot || '') });
+      $('cp-folder-open').title = dir ? `${this.pretty(dir)}\n${t('Apri la cartella nel Finder')}` : t('La cartella nasce con il primo messaggio');
+      $('cp-folder-open').classList.toggle('pending', !dir);
+    }
+    this.input.placeholder = task ? t('Descrivi il compito. ChatGPT fa un piano, esegue i passi e crea i file nella cartella.')
+      : t('Scrivi a ChatGPT. Invio per inviare, Shift+Invio per andare a capo.');
+    if (!this.streaming) $('cp-send').textContent = t(task ? 'Esegui' : 'Invia');
   }
 
   async regenIcon(refreshPrompt, mode = 'svg') {
@@ -138,12 +254,13 @@ export class ChatPanel {
   async reload(chatId = this.chatId) {
     const data = await api.chat(chatId);
     if (this.chatId !== chatId) return;
-    const { messages, busy, partial, ...chat } = data;
+    const { messages, busy, partial, steps, task_root, ...chat } = data;
+    if (task_root) this.taskRoot = task_root;
     this.o.chats.set(chatId, { ...this.o.chats.get(chatId), ...chat });
     this.renderHeader();
     this.renderMessages(messages);
     this.live = null;
-    if (busy) this.startLive(chatId, partial || '');
+    if (busy) this.startLive(chatId, partial || '', steps || []);
     this.setStreaming(!!busy);
   }
   /** La risposta continua in background: chiudere il pannello non la interrompe. */
@@ -168,7 +285,7 @@ export class ChatPanel {
     $('cp-icon').innerHTML = iconHTML(c) + (gen ? '<div class="spinner" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.5)"><div class="spin"></div></div>' : '');
     if (document.activeElement !== $('cp-title')) $('cp-title').value = c.title;
     $('cp-neighbors').checked = !!c.use_neighbor_context;
-    this.input.placeholder = t('Scrivi a ChatGPT. Invio per inviare, Shift+Invio per andare a capo.');
+    this.renderMode(c);
     $('cp-summary').textContent = c.summary || t('Non ancora disponibile: arriva dopo il primo scambio.');
     $('cp-keywords').textContent = c.keywords || '—';
     $('cp-prompt').textContent = c.image_prompt || '—';
@@ -179,22 +296,28 @@ export class ChatPanel {
   renderMessages(msgs) {
     this.list.innerHTML = '';
     if (!msgs.length) {
-      this.list.innerHTML = `<div class="empty-chat"><b>${t('Da dove partiamo?')}</b>${t('Scrivi la prima idea. Dopo la risposta la chat riceve un titolo e la sua icona.')}</div>`;
+      this.list.innerHTML = this.isTask()
+        ? `<div class="empty-chat task"><b>${t('Cosa devo fare?')}</b>${t('Descrivi il risultato che ti serve. ChatGPT fa un piano, esegue comandi e ricerche e consegna i file nella cartella della chat. Può modificare solo quella cartella.')}</div>`
+        : `<div class="empty-chat"><b>${t('Da dove partiamo?')}</b>${t('Scrivi la prima idea. Dopo la risposta la chat riceve un titolo e la sua icona.')}</div>`;
       return;
     }
     let inheritedShown = false;
     msgs.forEach((m, i) => {
       if (m.inherited && !inheritedShown) { this.list.insertAdjacentHTML('beforeend', `<div class="msg-divider">${t('— dalla chat di partenza —')}</div>`); inheritedShown = true; }
       if (inheritedShown && !m.inherited && msgs[i - 1]?.inherited) this.list.insertAdjacentHTML('beforeend', `<div class="msg-divider">${t('— nuova diramazione —')}</div>`);
-      this.addBubble(m.role, m.content, m.inherited);
+      this.addBubble(m.role, m.content, m.inherited, m.meta);
     });
     this.list.scrollTop = this.list.scrollHeight;
   }
-  addBubble(role, content, inherited) {
+  addBubble(role, content, inherited, meta) {
     const empty = this.list.querySelector('.empty-chat'); if (empty) empty.remove();
     const div = document.createElement('div');
-    div.className = `msg ${role}${inherited ? ' inherited' : ''}`;
-    if (role === 'user') div.textContent = content; else div.innerHTML = md(content);
+    div.className = `msg ${role}${inherited ? ' inherited' : ''}${meta ? ' worked' : ''}`;
+    if (role === 'user') div.textContent = content;
+    else if (meta) {
+      const steps = meta.steps?.length ? `<div class="steps">${stepsHTML(meta.steps)}</div>` : '';
+      div.innerHTML = `${steps}<div class="txt">${md(content)}</div>${filesHTML(meta.files)}`;
+    } else div.innerHTML = md(content);
     this.list.appendChild(div);
     return div;
   }
@@ -219,13 +342,44 @@ export class ChatPanel {
   }
 
   // ---------- Risposta in corso (arriva dagli eventi del server, anche per chat riaperte) ----------
-  startLive(chatId, text) {
+  startLive(chatId, text, steps = []) {
     const empty = this.list.querySelector('.empty-chat'); if (empty) empty.remove();
     const el = document.createElement('div');
     el.className = 'msg assistant live';
+    el.innerHTML = '<div class="steps"></div><div class="txt"></div>';
     this.list.appendChild(el);
-    this.live = { chatId, text, el };
+    const thinking = steps.filter(s => s.kind === 'think').pop()?.text || null;
+    this.live = { chatId, text, el, steps: new Map(steps.filter(s => s.kind !== 'think').map(s => [s.id, s])), thinking };
+    this.paintSteps();
     this.paintLive(true);
+  }
+  /** Un passo del lavoro in corso (piano, comando, ricerca, file): arriva dagli eventi del motore. */
+  onStep({ chatId, step }) {
+    if (chatId !== this.chatId || !step) return;
+    if (!this.live) this.startLive(chatId, '');
+    const l = this.live;
+    if (step.kind === 'think') l.thinking = step.text;
+    else { l.steps.set(step.id, step); if (step.kind !== 'plan') l.thinking = null; }
+    this.paintSteps();
+  }
+  paintSteps() {
+    if (this.stepPaint || !this.live) return;
+    this.stepPaint = requestAnimationFrame(() => {
+      this.stepPaint = 0;
+      const l = this.live, box = l?.el.querySelector('.steps');
+      if (!box || !l.el.isConnected) return;
+      const near = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 140;
+      const open = new Set([...box.querySelectorAll('details[data-id][open]')].map(d => d.dataset.id));
+      const closed = !!box.querySelector('details.acts:not([open])');
+      const old = box.querySelector('.acts-list');
+      const atEnd = !old || old.scrollHeight - old.scrollTop - old.clientHeight < 30;
+      box.innerHTML = stepsHTML([...l.steps.values()], { live: true, thinking: l.thinking });
+      box.querySelectorAll('details[data-id]').forEach(d => { if (open.has(d.dataset.id)) d.open = true; });
+      if (closed) box.querySelector('details.acts')?.removeAttribute('open');
+      const list = box.querySelector('.acts-list');
+      if (list && atEnd) list.scrollTop = list.scrollHeight;
+      if (near) this.list.scrollTop = this.list.scrollHeight;
+    });
   }
   paintLive(force) {
     const l = this.live; if (!l) return;
@@ -234,7 +388,7 @@ export class ChatPanel {
       this.livePaint = 0;
       if (!this.live?.el.isConnected) return;
       const near = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 140;
-      this.live.el.innerHTML = this.live.text ? md(this.live.text) : '<div class="typing"><span></span><span></span><span></span></div>';
+      this.live.el.querySelector('.txt').innerHTML = this.live.text ? md(this.live.text) : '<div class="typing"><span></span><span></span><span></span></div>';
       if (near) this.list.scrollTop = this.list.scrollHeight;
     });
   }
@@ -258,7 +412,7 @@ export class ChatPanel {
   setStreaming(on) {
     this.streaming = on;
     const b = $('cp-send');
-    b.textContent = t(on ? 'Stop' : 'Invia');
+    b.textContent = t(on ? 'Stop' : this.isTask() ? 'Esegui' : 'Invia');
     b.classList.toggle('stop', on);
   }
 }

@@ -16,6 +16,9 @@ L'AI non è solo dentro le chat, ma lavora anche sulla mappa:
 - **Unisce** più chat in una conversazione nuova che parte dai loro riassunti.
 - Ogni chat può ricevere il **contesto delle chat collegate** con le frecce.
 
+Quando un'idea è pronta, una chat può passare da **Brainstorm** a **Esegui** e portare a termine il compito: fa un piano,
+esegue comandi, cerca sul web e consegna i file in una cartella del tuo Mac. Vedi [Esegui](#esegui-chat-che-portano-a-termine-i-compiti).
+
 L'app gira sul tuo computer e usa **ChatGPT tramite Codex di OpenAI**, con il tuo abbonamento ChatGPT (Plus o Pro), senza chiavi API a consumo. Chat, mappe e icone restano in un archivio locale; le icone le disegna il modello, oppure sono badge che personalizzi tu.
 
 ---
@@ -57,11 +60,40 @@ Le chat, i riassunti, le icone e gli strumenti della mappa usano **ChatGPT trami
 (`@openai/codex-sdk`), incluso nell'app. L'accesso si fa con **Accedi con ChatGPT** (al primo avvio o da Impostazioni)
 e resta sul tuo computer, in `~/.codex`: vale anche se avevi già fatto l'accesso nell'app Codex.
 - In ⚙ Impostazioni → Modello scegli il modello: GPT-5.6 Sol, Terra o Luna, oppure **Altro…** per scriverne un altro.
-- Codex lavora in una cartella vuota in sola lettura: non vede l'archivio delle chat.
+- Nelle chat Brainstorm Codex lavora in una cartella vuota in sola lettura: non vede l'archivio delle chat.
+  Nelle chat Esegui lavora nella cartella di lavoro della chat (vedi sopra).
 - "Dirama" crea una nuova chat che riceve la conversazione come contesto.
 - Perché solo ChatGPT: OpenAI permette ai progetti open source e a quelli personali che girano in locale di usare
   l'abbonamento ChatGPT dei loro utenti. Anthropic invece chiede ai prodotti costruiti con l'Agent SDK di Claude
   di usare una API key a consumo, quindi questa versione pubblica non include Claude.
+
+## Esegui: chat che portano a termine i compiti
+In alto nel pannello di ogni chat c'è l'interruttore **Brainstorm | Esegui**.
+- **Brainstorm** (predefinito): la chat ragiona con te, in sola lettura, come sempre.
+- **Esegui**: la chat lavora. ChatGPT scrive un piano, lo esegue un passo alla volta (comandi, ricerche, modifiche ai file),
+  controlla il risultato e alla fine scrive un resoconto con i file prodotti.
+
+Cosa vedi mentre lavora:
+- il **piano** con le caselle che si spuntano;
+- i **passi**: ogni comando con il suo output (clic per aprirlo), le ricerche sul web, i file creati o modificati;
+- alla fine i **file prodotti**: **Apri** li apre con l'app predefinita del Mac, **Finder** li mostra nella cartella.
+Sulla mappa le chat in modalità Esegui hanno il segno `›_` sull'icona; mentre lavorano l'icona pulsa come sempre.
+
+**La cartella di lavoro.** Al primo messaggio in modalità Esegui chatStorm crea una cartella in `~/Documents/chatStorm`,
+con la data e le prime parole della richiesta (per esempio `2026-12-03 Report sui concorrenti`). Con **Cambia** ne scegli
+un'altra, per esempio la cartella di un progetto. In Impostazioni → Esegui puoi cambiare dove nascono le cartelle.
+
+**Cosa può fare e cosa no.** Codex lavora nella sandbox di macOS in modalità `workspace-write`:
+- può creare e modificare file **solo nella cartella di lavoro** della chat (più i file temporanei);
+- può leggere gli altri file del Mac, come Codex da terminale: non dargli una cartella con dati che non vuoi mandare a OpenAI;
+- i comandi non usano internet, salvo che tu lo attivi in Impostazioni → Esegui (serve per scaricare file o installare pacchetti);
+  la ricerca sul web dipende dall'opzione "Permetti di cercare sul web nelle chat";
+- non chiede conferme durante il lavoro: si ferma con **Stop**;
+- non si possono usare come cartella di lavoro la cartella utente intera, il disco, le cartelle di sistema o i dati dell'app.
+Per gli script ha sempre il comando `node`: nell'app è il Node incluso in chatStorm, quindi non serve installarlo.
+
+**Un modo di usarla.** Ragiona in una o più chat Brainstorm, collegale con una freccia a una chat Esegui e lascia attivo
+"Contesto dai collegati": la chat Esegui riceve i riassunti delle idee e le trasforma in un documento, una tabella o un prototipo.
 
 ## Lingua
 In ⚙ Impostazioni → Generale scegli **Italiano** o **English**: cambia la lingua dell'interfaccia e quella in cui rispondono
@@ -127,6 +159,8 @@ Premi `?` nell'app per l'elenco delle scorciatoie.
 - Tutto l'archivio sta in `~/Library/Application Support/chatStorm/data` (`canvas.db` SQLite e la cartella `icons`).
   Per fare un backup copia quella cartella, oppure scarica le mappe in JSON.
 - I messaggi vengono inviati a OpenAI per generare le risposte; la conservazione dipende dalle impostazioni del tuo account ChatGPT.
+  Nelle chat Esegui arrivano a OpenAI anche i file e gli output dei comandi che Codex legge per fare il lavoro.
+- Le mappe scaricate in JSON ricordano se una chat era in modalità Esegui, ma non il percorso della sua cartella.
 - Il motore non apre porte di rete: risponde solo alla finestra dell'app.
 - All'avvio l'app legge da GitHub il numero dell'ultima versione pubblicata. Non invia nessun dato tuo.
 - Le chiavi dei servizi immagini sono salvate in chiaro in `canvas.db`: non condividere quella cartella.
@@ -136,7 +170,8 @@ Premi `?` nell'app per l'elenco delle scorciatoie.
 ```
 server/index.js    motore locale: API e streaming su un socket privato dell'app (senza porte)
 server/model.js    ponte verso il modello (+ modalità simulata)
-server/codex.js    Codex SDK di OpenAI (ChatGPT)
+server/codex.js    Codex SDK di OpenAI (ChatGPT): sandbox, opzioni e passi del lavoro
+server/task.js     modalità Esegui: cartelle di lavoro, file prodotti, apertura nel Finder
 server/ai.js       riassunto → prompt icona, collegamenti, temi, sintesi, contesto dai collegati
 server/images.js   Pollinations / Cloudflare
 server/svg.js      pulizia degli SVG disegnati dal modello
@@ -152,7 +187,8 @@ public/            interfaccia (JavaScript puro, nessuna build)
 - Le chat esistenti su chatgpt.com non sono importabili: questa app ha un suo archivio.
 - I caratteri (Bricolage Grotesque, Fraunces) arrivano da Google Fonts; offline si usano quelli di sistema.
 - Solo per Mac. L'app non è ancora firmata con Apple: al primo avvio serve "Apri comunque" (vedi sopra).
-- Nelle chat Codex lavora in sola lettura in una cartella vuota, con al massimo la ricerca web: niente file o comandi sul tuo computer.
+- Le chat Brainstorm non toccano il computer. Le chat Esegui sì, ma solo nella loro cartella di lavoro (vedi Esegui).
+- In modalità Esegui Codex non chiede conferme passo per passo: il Codex SDK lavora senza approvazioni interattive.
 
 ## Licenza
 chatStorm è distribuita con la **[PolyForm Noncommercial 1.0.0](LICENSE.md)**.

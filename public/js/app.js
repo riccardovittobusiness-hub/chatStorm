@@ -414,7 +414,8 @@ function renderChatList() {
     const li = document.createElement('li');
     li.className = panel.chatId === c.id ? 'open' : '';
     li.title = c.summary || '';
-    li.innerHTML = `<div class="thumb">${iconHTML(c)}</div><div class="t"><div></div><small>${busyChats.has(c.id) ? `<span class="busy-text">${t('ChatGPT sta rispondendo…')}</span>` : tn(c.msg_count, '1 messaggio', '{n} messaggi')}</small></div>
+    const busyText = t(c.mode === 'task' ? 'ChatGPT sta lavorando…' : 'ChatGPT sta rispondendo…');
+    li.innerHTML = `<div class="thumb">${iconHTML(c)}${c.mode === 'task' ? '<i class="task-mark">›_</i>' : ''}</div><div class="t"><div></div><small>${busyChats.has(c.id) ? `<span class="busy-text">${busyText}</span>` : tn(c.msg_count, '1 messaggio', '{n} messaggi')}</small></div>
       <button class="del" title="${t('Elimina la chat')}">🗑</button>`;
     li.querySelector('.t div').textContent = c.title;
     li.onclick = (e) => {
@@ -745,6 +746,7 @@ async function init() {
   if (/Electron/.test(navigator.userAgent)) document.body.classList.add('in-app');
   const status = await api.status();
   setLang(status.settings?.uiLang);
+  panel.home = status.home || '';
   translateDOM(document.body);
   wire();
   setWheelMode(localStorage.getItem('cc:wheel') || 'zoom');
@@ -759,6 +761,7 @@ async function init() {
   if (!status.mock) startupChecks(status);
   api.events((ev) => {
     if (ev.type === 'chat-delta') panel.onDelta(ev.data);
+    if (ev.type === 'chat-step') panel.onStep(ev.data);
     if (ev.type === 'chat-busy') {
       ev.data.busy ? busyChats.add(ev.data.chatId) : busyChats.delete(ev.data.chatId);
       board.render(); renderChatList();

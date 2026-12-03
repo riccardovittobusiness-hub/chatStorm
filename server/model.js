@@ -1,6 +1,8 @@
 // Ponte verso il modello: ChatGPT tramite il Codex SDK di OpenAI (usa il login ChatGPT di Codex sul tuo computer).
 // Con --mock risponde con testo simulato: utile per provare l'interfaccia.
 import { codexStream, codexOneShot } from './codex.js';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 export const MOCK = process.argv.includes('--mock') || process.env.CANVAS_MOCK === '1';
 
@@ -8,13 +10,29 @@ const BASE_SYSTEM = (lang) => `Sei un partner di brainstorming dentro una lavagn
 Ogni conversazione è un nodo di una mappa di idee: sii concreto, fai emergere opzioni, ipotesi, rischi e domande aperte.
 Preferisci risposte strutturate e brevi; usa elenchi quando aiutano. Rispondi in ${lang} salvo diversa richiesta.`;
 
+// Modalità Esegui: le regole arrivano a ogni messaggio, perché una chat può passare da brainstorming a Esegui e ritorno.
+const TASK_TURN = (lang, dir) => `<modalità_esegui>
+Ora sei in modalità Esegui: porta a termine il compito, non limitarti a dare consigli.
+- Lavori nella cartella ${JSON.stringify(dir)}: è la directory corrente. Crea lì i risultati e non modificare file fuori da lì.
+- Procedi da solo: fai un piano breve (la lista dei passi), eseguilo e controlla il risultato. Fai domande solo se manca un'informazione senza cui il lavoro verrebbe sbagliato.
+- Consegna file finiti e usabili, con nomi chiari: documenti in Markdown o HTML, tabelle in CSV, codice nei suoi file. Per script e conversioni puoi usare il comando node.
+- Non cancellare e non sovrascrivere file che non hai creato tu, salvo richiesta esplicita.
+- Alla fine scrivi un resoconto breve: cosa hai fatto, i nomi dei file prodotti, cosa resta da fare o da verificare.
+Rispondi in ${lang}.
+</modalità_esegui>`;
+const CHAT_TURN_AFTER_TASK = `<modalità_brainstorming>
+Ora sei di nuovo in modalità brainstorming: ragiona con l'utente senza eseguire comandi e senza modificare file.
+</modalità_brainstorming>`;
+
 /**
  * Chat in streaming.
  * @returns {Promise<{text: string, sessionId: string|null}>}
  */
-export async function streamChat({ prompt, sessionId, extraSystem, settings, onDelta, signal }) {
-  if (MOCK) return mockStream(prompt, extraSystem, onDelta, signal);
-  return codexStream({ prompt, threadId: sessionId, system: BASE_SYSTEM(settings.language), extraSystem, onDelta, signal, settings });
+export async function streamChat({ prompt, sessionId, extraSystem, settings, onDelta, onStep, signal, task = null, wasTask = false }) {
+  if (MOCK) return task ? mockTask(prompt, task.dir, onDelta, onStep, signal) : mockStream(prompt, extraSystem, onDelta, signal);
+  const turnSystem = task ? TASK_TURN(settings.language, task.dir) : (wasTask && sessionId ? CHAT_TURN_AFTER_TASK : '');
+  return codexStream({ prompt, threadId: sessionId, system: BASE_SYSTEM(settings.language), turnSystem, extraSystem,
+    onDelta, onStep, signal, settings, task });
 }
 
 /** Chiamata singola senza strumenti né sessione, per riassunti e strumenti della mappa. */
@@ -48,6 +66,34 @@ async function mockStream(prompt, extraSystem, onDelta, signal) {
     text += word; onDelta?.(word);
     await sleep(Number(process.env.CANVAS_MOCK_DELAY || 12));
   }
+  return { text, sessionId: 'mock-' + Math.random().toString(36).slice(2) };
+}
+
+/** Task simulato: piano, ricerca, comandi e un file vero nella cartella di lavoro, per provare l'interfaccia. */
+async function mockTask(prompt, dir, onDelta, onStep, signal) {
+  const wait = (ms) => sleep(Number(process.env.CANVAS_MOCK_DELAY || 12) * ms / 12);
+  const stop = () => { if (signal?.aborted) throw new Error('Interrotto'); };
+  const plan = ['Capire cosa serve', 'Cercare le informazioni', 'Scrivere il documento', 'Controllare il risultato'];
+  const planStep = (n) => onStep?.({ id: 'plan', kind: 'plan', items: plan.map((text, i) => ({ text, done: i < n })) });
+  planStep(0); await wait(250); stop();
+  onStep?.({ id: 'think-1', kind: 'think', text: 'Analizzo la richiesta' }); await wait(250); stop();
+  planStep(1);
+  onStep?.({ id: 'search-1', kind: 'search', query: prompt.slice(0, 60), status: 'in_progress' }); await wait(400); stop();
+  onStep?.({ id: 'search-1', kind: 'search', query: prompt.slice(0, 60), status: 'completed' });
+  planStep(2);
+  onStep?.({ id: 'cmd-1', kind: 'cmd', command: 'ls -la', status: 'in_progress', exit: null, output: '' }); await wait(300); stop();
+  onStep?.({ id: 'cmd-1', kind: 'cmd', command: 'ls -la', status: 'completed', exit: 0, output: 'total 0\ndrwxr-xr-x  2 utente  staff  64 .\n' });
+  const name = 'risultato.md';
+  writeFileSync(join(dir, name), `# Risultato simulato\n\nRichiesta: ${prompt}\n\n- Punto uno\n- Punto due\n`);
+  writeFileSync(join(dir, 'dati.csv'), 'voce,valore\nA,1\nB,2\n');
+  onStep?.({ id: 'edit-1', kind: 'edit', status: 'completed', changes: [{ path: name, kind: 'add' }] });
+  onStep?.({ id: 'cmd-2', kind: 'cmd', command: 'node -e "require(\'fs\').writeFileSync(\'dati.csv\', …)"', status: 'completed', exit: 0, output: '' });
+  planStep(3); await wait(250); stop();
+  onStep?.({ id: 'cmd-3', kind: 'cmd', command: `wc -l ${name}`, status: 'failed', exit: 1, output: 'wc: esempio di comando fallito\n' });
+  planStep(4);
+  const reply = `**[Task simulato]** Ho preparato i file nella cartella di lavoro.\n\n- \`${name}\`: il documento con i punti principali\n- \`dati.csv\`: una tabella di esempio\n\nDa verificare: i contenuti sono finti, servono solo a provare l'interfaccia.`;
+  let text = '';
+  for (const word of reply.split(/(\s+)/)) { stop(); text += word; onDelta?.(word); await wait(12); }
   return { text, sessionId: 'mock-' + Math.random().toString(36).slice(2) };
 }
 

@@ -7,7 +7,7 @@ name: App per Mac
 on:
   workflow_dispatch:
   push:
-    branches: [prova-build]
+    branches: [prova-build, esegui-task]
     tags: ['v*']
 
 jobs:

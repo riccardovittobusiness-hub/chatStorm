@@ -175,6 +175,16 @@
         <button class="ghost" id="cp-expand" title="Espandi a tutto schermo">⤢</button>
         <button class="ghost" id="cp-close" title="Chiudi (Esc)">✕</button>
       </div>
+      <div class="cp-modebar">
+        <div class="seg cp-mode" id="cp-mode" role="radiogroup" aria-label="Modalità della chat">
+          <button type="button" data-mode="chat" title="Ragiona con te: idee, opzioni, rischi e domande aperte">Brainstorm</button>
+          <button type="button" data-mode="task" title="Porta a termine il compito: piano, comandi, ricerche e file in una cartella del Mac">Esegui</button>
+        </div>
+        <div class="cp-folder" id="cp-folder" hidden>
+          <button type="button" class="ghost" id="cp-folder-open" title="Apri la cartella nel Finder"><span class="fi" aria-hidden="true"></span><span id="cp-folder-name"></span></button>
+          <button type="button" class="ghost" id="cp-folder-change" title="Scegli in quale cartella lavora questa chat">Cambia</button>
+        </div>
+      </div>
       <div class="cp-tools">
         <button id="cp-info-toggle">Icona e riassunto</button>
         <button id="cp-fork" title="Nuova chat che continua da questa">⑂ Dirama</button>
@@ -276,6 +286,14 @@
           <select name="uiLang"><option value="it">Italiano</option><option value="en">English</option></select></label>
         <label>Aggiorna il riassunto ogni N messaggi <input name="resummarizeEvery" type="number" min="2" max="50"></label>
         <label class="check"><input type="checkbox" name="webTools"> Permetti di cercare sul web nelle chat</label>
+      </fieldset>
+      <fieldset>
+        <legend>Esegui</legend>
+        <p class="hint">Nelle chat in modalità Esegui ChatGPT porta a termine i compiti: fa un piano, esegue comandi e crea file. Può modificare solo la cartella di lavoro della chat.</p>
+        <p class="hint">Senza internet i comandi lavorano solo sui file. La ricerca sul web dipende dall'opzione qui sopra.</p>
+        <label>Dove creare le cartelle dei task <small>lascia vuoto per usare Documenti/chatStorm</small>
+          <input name="taskRoot" autocomplete="off" spellcheck="false" placeholder="~/Documents/chatStorm"></label>
+        <label class="check"><input type="checkbox" name="taskNetwork"> Permetti ai comandi dei task di usare internet</label>
       </fieldset>
       <div class="dialog-actions">
         <button value="cancel" formnovalidate>Annulla</button>
