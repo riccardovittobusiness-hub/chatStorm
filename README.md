@@ -92,6 +92,17 @@ un'altra, per esempio la cartella di un progetto. In Impostazioni → Esegui puo
 - non si possono usare come cartella di lavoro la cartella utente intera, il disco, le cartelle di sistema o i dati dell'app.
 Per gli script ha sempre il comando `node`: nell'app è il Node incluso in chatStorm, quindi non serve installarlo.
 
+**Anteprime, come gli artifact.** Clic su un file prodotto (o sul pulsante **File** accanto alla cartella) e al centro
+si apre il pannello anteprime, accanto alla chat:
+- pagine **HTML** con i loro CSS, immagini e script, **immagini** e SVG, **Markdown** impaginato, **CSV** come tabella,
+  **JSON** e **codice** con i numeri di riga, video e audio;
+- sul Mac anche i documenti **Word/RTF** (convertiti con `textutil`) e la prima pagina di **PDF, Excel, PowerPoint,
+  Keynote, Numbers e Pages** (con Quick Look);
+- schede **Anteprima | Codice**, elenco di tutti i file della cartella, **Copia**, **Apri** (con l'app del Mac),
+  **Finder**, **⤢** per allargare, **Esc** per chiudere. Se il task modifica il file aperto, l'anteprima si aggiorna da sola.
+Anche nelle chat Brainstorm i blocchi di codice HTML, SVG, Markdown, CSV e JSON hanno **Anteprima** e **Copia**.
+Le pagine girano in un riquadro isolato: possono usare i loro script, ma non vedono l'app né i suoi dati.
+
 **Un modo di usarla.** Ragiona in una o più chat Brainstorm, collegale con una freccia a una chat Esegui e lascia attivo
 "Contesto dai collegati": la chat Esegui riceve i riassunti delle idee e le trasforma in un documento, una tabella o un prototipo.
 
