@@ -5,12 +5,14 @@ import { ChatPanel } from './chatpanel.js';
 import { Viewer } from './viewer.js';
 import { Overview } from './overview.js';
 import { badgeOf, initials } from './badge.js';
-import { t, tn, setLang, translateDOM } from './i18n.js';
+import { t, tn, setLang, translateDOM, LANG } from './i18n.js';
+import { permsFieldsHTML, wirePerms, fillPerms, readPerms } from './perms.js';
 import * as G from './geom.js';
 
 const $ = (id) => document.getElementById(id);
 const chats = new Map();
 const busyChats = new Set();          // chat in cui il modello sta rispondendo
+const waitingChats = new Set();       // chat che aspettano un permesso o una risposta
 let boardId = null;
 let boardsCache = [];
 let turning = false;
@@ -18,13 +20,14 @@ const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 // ---------- Avvisi ----------
 let toastTimer;
-function toast(msg, { spin = false, error = false, ms = 3500 } = {}) {
+function toast(msg, { spin = false, error = false, ms = 3500, action = null } = {}) {
   const t = $('toast');
   clearTimeout(toastTimer);
   t.hidden = false;
   t.className = error ? 'error' : '';
-  t.innerHTML = (spin ? '<div class="spin"></div>' : '') + '<span></span>';
+  t.innerHTML = (spin ? '<div class="spin"></div>' : '') + '<span></span>' + (action ? '<button type="button"></button>' : '');
   t.querySelector('span').textContent = msg;
+  if (action) { const b = t.querySelector('button'); b.textContent = action.label; b.onclick = () => { t.hidden = true; action.fn(); }; }
   if (!spin) toastTimer = setTimeout(() => { t.hidden = true; }, ms);
   return () => { t.hidden = true; };
 }
@@ -66,6 +69,7 @@ async function flushSave() {
 const board = new Board({
   getChat: (id) => chats.get(id),
   isBusy: (id) => busyChats.has(id),
+  isWaiting: (id) => waitingChats.has(id),
   onSave: scheduleSave,
   onViewChange: (v) => {
     clearTimeout(viewTimer);
@@ -104,6 +108,7 @@ const panel = new ChatPanel({
   onFork: (id) => forkChat(id),
   onDelete: (id) => deleteChats([id]),
   onLayout: () => board.applyView(),
+  onPerms: (id) => openPermsDialog(id),
   onPreview: (chatId, path) => viewer.openFile(chatId, path),
   onPreviewContent: (src) => viewer.openContent(src),
 });
@@ -424,7 +429,9 @@ function renderChatList() {
     li.className = panel.chatId === c.id ? 'open' : '';
     li.title = c.summary || '';
     const busyText = t(c.mode === 'task' ? 'ChatGPT sta lavorando…' : 'ChatGPT sta rispondendo…');
-    li.innerHTML = `<div class="thumb">${iconHTML(c)}${c.mode === 'task' ? '<i class="task-mark">›_</i>' : ''}</div><div class="t"><div></div><small>${busyChats.has(c.id) ? `<span class="busy-text">${busyText}</span>` : tn(c.msg_count, '1 messaggio', '{n} messaggi')}</small></div>
+    const state = waitingChats.has(c.id) ? `<span class="wait-text">${t('Aspetta il tuo permesso')}</span>`
+      : busyChats.has(c.id) ? `<span class="busy-text">${busyText}</span>` : tn(c.msg_count, '1 messaggio', '{n} messaggi');
+    li.innerHTML = `<div class="thumb">${iconHTML(c)}${c.mode === 'task' ? '<i class="task-mark">›_</i>' : ''}</div><div class="t"><div></div><small>${state}</small></div>
       <button class="del" title="${t('Elimina la chat')}">🗑</button>`;
     li.querySelector('.t div').textContent = c.title;
     li.onclick = (e) => {
@@ -468,8 +475,10 @@ async function openSettings() {
   const s = await api.settings();
   const f = $('settings-form');
   await fillModelSelects(s);
+  fillPerms($('settings-perms'), { commands: s.permCommands, files: s.permFiles, dirs: parseList(s.permDirs), network: s.taskNetwork === 'true', browser: s.permBrowser === 'true' });
+  allowedRules = parseList(s.allowedCommands); renderAllowed();
   for (const el of f.elements) {
-    if (!el.name || !(el.name in s) || el.dataset.model) continue;
+    if (!el.name || !(el.name in s) || el.dataset.model || el.closest('[data-perms]')) continue;
     if (el.type === 'radio') el.checked = el.value === s[el.name];
     else if (el.type === 'checkbox') el.checked = s[el.name] === 'true';
     else el.value = s[el.name];
@@ -485,9 +494,11 @@ async function openSettings() {
   $('settings-dialog').showModal();
 }
 function readSettingsForm() {
-  const out = {};
+  const p = readPerms($('settings-perms'));
+  const out = { permCommands: p.commands, permFiles: p.files, permDirs: JSON.stringify(p.dirs), taskNetwork: p.network ? 'true' : 'false',
+    permBrowser: p.browser ? 'true' : 'false', allowedCommands: JSON.stringify(allowedRules) };
   for (const el of $('settings-form').elements) {
-    if (!el.name) continue;
+    if (!el.name || el.closest('[data-perms]')) continue;
     if (el.type === 'radio') { if (el.checked) out[el.name] = el.value; }
     else if (el.type === 'checkbox') out[el.name] = el.checked ? 'true' : 'false';
     else if (el.dataset.model && el.value === '__custom') out[el.name] = el.parentNode.querySelector('.custom-model').value.trim();
@@ -495,6 +506,60 @@ function readSettingsForm() {
   }
   return out;
 }
+// ---------- Permessi (modalità Esegui) ----------
+const parseList = (v) => { try { const a = JSON.parse(v || '[]'); return Array.isArray(a) ? a : []; } catch { return []; } };
+const prettyPath = (p = '') => (panel.home && p.startsWith(panel.home) ? '~' + p.slice(panel.home.length) : p);
+let allowedRules = [];
+function renderAllowed() {
+  $('allowed-list').innerHTML = allowedRules.length
+    ? allowedRules.map((r, i) => `<li><code></code><button type="button" class="ghost" data-del="${i}" title="${t('Togli')}" aria-label="${t('Togli')}">✕</button></li>`).join('')
+    : `<li class="none">${t('Nessuno per ora.')}</li>`;
+  $('allowed-list').querySelectorAll('code').forEach((c, i) => { c.textContent = allowedRules[i].prefix.join(' ') + ' …'; });
+}
+/** Sceglie una cartella con la finestra del Mac (o, fuori dall'app, scrivendo il percorso). */
+async function pickDir(from) {
+  let p = await api.chooseFolder(from || panel.taskRoot || '', LANG);
+  if (p === undefined) p = window.prompt(t('Percorso della cartella'), from || '');
+  return p ? p.trim() : null;
+}
+let permsChatId = null;
+async function openPermsDialog(chatId) {
+  const c = chats.get(chatId); if (!c) return;
+  let p = c.perms_effective;
+  if (!p) { try { p = (await api.chat(chatId)).perms_effective; } catch (e) { return toast(e.message, { error: true }); } }
+  permsChatId = chatId;
+  fillPerms($('perms-fields'), p);
+  $('perms-error').textContent = '';
+  $('perms-intro').textContent = (p.custom ? t('Questa chat ha permessi suoi.') : t('Questa chat segue i permessi predefiniti delle Impostazioni.'))
+    + ' ' + t(busyChats.has(chatId) ? 'Le modifiche valgono dalla prossima risposta.' : 'Valgono dalla prossima risposta.');
+  $('perms-reset').hidden = !p.custom;
+  $('perms-dialog').showModal();
+}
+async function savePerms(body) {
+  try {
+    const c = await api.updateChat(permsChatId, { perms: body });
+    chatUpdated(c);
+    $('perms-dialog').close();
+    toast(body ? t('Permessi della chat salvati') : t('La chat ora segue i permessi predefiniti'));
+  } catch (e) { $('perms-error').textContent = e.message; }
+}
+/** Dopo aver cambiato i predefiniti: i permessi delle chat vanno riletti (quella aperta subito, le altre quando servono). */
+function refreshOpenPerms() {
+  for (const c of chats.values()) delete c.perms_effective;
+  const id = panel.chatId;
+  if (id) api.chat(id).then(d => chatUpdated({ id, perms_effective: d.perms_effective })).catch(() => {});
+}
+/** Una chat chiede un permesso: se non è aperta lo dico (e, con la finestra in secondo piano, anche con una notifica del Mac). */
+function notifyApproval({ chatId }) {
+  if (panel.chatId === chatId && document.hasFocus()) return;
+  const c = chats.get(chatId), title = c?.title || t('Una chat');
+  const open = () => { const it = board.state.items.find(i => i.chatId === chatId); if (it) board.focusItem(it.id); panel.open(chatId); };
+  if (panel.chatId !== chatId) toast(t('«{title}» aspetta il tuo permesso', { title }), { ms: 12000, action: { label: t('Apri'), fn: open } });
+  if (!document.hasFocus() && 'Notification' in window && Notification.permission === 'granted') {
+    try { const n = new Notification('chatStorm', { body: t('«{title}» aspetta il tuo permesso', { title }), silent: false }); n.onclick = () => { window.focus(); open(); }; } catch {}
+  }
+}
+
 function updateProviderFields() {
   const f = $('settings-form');
   const v = f.querySelector('[name=imageProvider]:checked')?.value;
@@ -599,11 +664,22 @@ function wire() {
   $('settings-save').onclick = async (e) => {
     e.preventDefault();
     const before = (await api.settings()).uiLang;
-    const saved = await api.saveSettings(readSettingsForm());
+    let saved;
+    try { saved = await api.saveSettings(readSettingsForm()); } catch (err) { return toast(t('Impostazioni non salvate: {msg}', { msg: err.message }), { error: true, ms: 7000 }); }
     $('settings-dialog').close();
     if (saved.uiLang !== before) { await flushSave(); location.reload(); return; }   // nuova lingua: ricarico l'interfaccia
     toast(t('Impostazioni salvate'));
+    refreshOpenPerms();
   };
+  // permessi: nelle Impostazioni (predefiniti) e nella finestra di ogni chat
+  $('settings-perms').innerHTML = permsFieldsHTML('sp');
+  $('perms-fields').innerHTML = permsFieldsHTML('cp', { web: true });
+  const onPermError = (err) => toast(err.message, { error: true });
+  wirePerms($('settings-perms'), { pickDir, pretty: prettyPath, onError: onPermError });
+  wirePerms($('perms-fields'), { pickDir, pretty: prettyPath, onError: onPermError });
+  $('allowed-list').onclick = (e) => { const d = e.target.closest('[data-del]'); if (d) { allowedRules.splice(+d.dataset.del, 1); renderAllowed(); } };
+  $('perms-save').onclick = (e) => { e.preventDefault(); savePerms(readPerms($('perms-fields'))); };
+  $('perms-reset').onclick = () => savePerms(null);
   $('test-image').onclick = async () => {
     await api.saveSettings(readSettingsForm());
     $('test-result').innerHTML = '<span class="spin" style="display:inline-block;vertical-align:middle"></span> ' + t('genero…');
@@ -767,19 +843,28 @@ async function init() {
   const last = localStorage.getItem('cc:board');
   await switchBoard(boardsCache.some(b => b.id === last) ? last : boardsCache[0].id, 0);
   for (const id of await api.busy().catch(() => [])) busyChats.add(id);
+  for (const id of await api.waiting().catch(() => [])) waitingChats.add(id);
   board.render(); renderChatList();
   if (!status.mock) startupChecks(status);
+  if ('Notification' in window && Notification.permission === 'default' && document.body.classList.contains('in-app')) Notification.requestPermission().catch(() => {});
   let motorUp = true;
   api.events((ev) => {
     if (ev.type === 'chat-delta') panel.onDelta(ev.data);
     if (ev.type === 'chat-step') { panel.onStep(ev.data); viewer.onActivity(ev.data.chatId); }
     if (ev.type === 'chat-busy') {
-      ev.data.busy ? busyChats.add(ev.data.chatId) : busyChats.delete(ev.data.chatId);
+      ev.data.busy ? busyChats.add(ev.data.chatId) : (busyChats.delete(ev.data.chatId), waitingChats.delete(ev.data.chatId));
       if (!ev.data.busy) viewer.onActivity(ev.data.chatId);
       board.render(); renderChatList();
       panel.onBusy(ev.data);
     }
     if (ev.type === 'chat') chatUpdated(ev.data);
+    if (ev.type === 'chat-approval') { panel.onApproval(ev.data); notifyApproval(ev.data); }
+    if (ev.type === 'chat-approval-done') panel.onApprovalDone(ev.data);
+    if (ev.type === 'chat-waiting') {
+      ev.data.waiting ? waitingChats.add(ev.data.chatId) : waitingChats.delete(ev.data.chatId);
+      board.render(); renderChatList();
+    }
+    if (ev.type === 'settings' && $('settings-dialog').open) api.settings().then(s => { allowedRules = parseList(s.allowedCommands); renderAllowed(); }).catch(() => {});
     if (ev.type === 'chat-deleted') {
       chats.delete(ev.data.id);
       board.removeChatEverywhere(ev.data.id);
@@ -788,7 +873,7 @@ async function init() {
     }
   }, (up) => {
     // il motore non risponde: niente pannelli bloccati su "Stop"; quando torna, ricarico lo stato
-    if (!up && motorUp) { motorUp = false; busyChats.clear(); board.render(); renderChatList(); panel.onMotorDown(); }
+    if (!up && motorUp) { motorUp = false; busyChats.clear(); waitingChats.clear(); board.render(); renderChatList(); panel.onMotorDown(); }
     else if (up && !motorUp) { motorUp = true; if (panel.chatId) panel.reload().catch(() => {}); }
   });
   window.addEventListener('beforeunload', () => {

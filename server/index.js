@@ -14,6 +14,7 @@ import * as ai from './ai.js';
 import { generateImage } from './images.js';
 import * as portable from './portable.js';
 import * as task from './task.js';
+import * as perms from './perms.js';
 import { homedir } from 'node:os';
 
 // Un errore imprevisto non deve spegnere il motore (la finestra resterebbe senza risposte): lo scrivo nel registro e vado avanti.
@@ -68,7 +69,7 @@ function broadcast(type, data) {
   const payload = `data: ${JSON.stringify({ type, data })}\n\n`;
   for (const res of clients) res.write(payload);
 }
-const chatUpdated = (chat) => chat && broadcast('chat', chat);
+const chatUpdated = (chat) => chat && broadcast('chat', { ...chat, perms_effective: perms.forChat(chat, db.getSettings()) });
 
 // Avviato dall'app per Mac: si spegne da solo se nessuna finestra è aperta per N minuti.
 const AUTO_EXIT_MIN = Number(process.env.CANVAS_AUTO_EXIT || 0);
@@ -163,6 +164,15 @@ route('DELETE', '/api/codex/login', () => codexLoginCancel());
 route('GET', '/api/models', () => ({ codex: CODEX_MODELS }));
 route('PUT', '/api/settings', async ({ body }) => {
   for (const k of SECRET) if (typeof body[k] === 'string' && body[k].startsWith('••••')) delete body[k];
+  // permessi predefiniti: valori ammessi, cartelle controllate, regole dei comandi ben formate
+  if (body.permCommands !== undefined && !perms.COMMANDS.includes(body.permCommands)) delete body.permCommands;
+  if (body.permFiles !== undefined && !perms.FILES.includes(body.permFiles)) delete body.permFiles;
+  if (body.permDirs !== undefined) body.permDirs = JSON.stringify(perms.clean({ dirs: body.permDirs }).dirs);
+  if (body.allowedCommands !== undefined) {
+    const rules = (Array.isArray(body.allowedCommands) ? body.allowedCommands : JSON.parse(body.allowedCommands || '[]'))
+      .filter(r => Array.isArray(r?.prefix) && r.prefix.length && r.prefix.every(t => typeof t === 'string' && t.length < 80)).slice(0, 200);
+    body.allowedCommands = JSON.stringify(rules.map(r => ({ prefix: r.prefix.slice(0, 4), added: r.added || Date.now() })));
+  }
   return maskSettings(db.saveSettings(body));
 });
 route('POST', '/api/images/test', async () => {
@@ -190,6 +200,7 @@ route('GET', '/api/chats/:id', ({ id }) => {
   if (!chat) throw Object.assign(new Error('Chat non trovata'), { status: 404 });
   const job = running.get(id);
   return { ...chat, messages: db.getMessages(id), busy: !!job, partial: job?.acc || '', steps: job ? [...job.steps.values()] : [],
+    approvals: job ? [...job.approvals.values()].map(p => p.approval) : [], perms_effective: perms.forChat(chat, db.getSettings()),
     task_root: task.taskRoot(db.getSettings()) };
 });
 route('POST', '/api/chats', async ({ body }) => {
@@ -233,9 +244,26 @@ route('PATCH', '/api/chats/:id', ({ id, body }) => {
     if (body.mode !== undefined) patch.mode = body.mode === 'task' ? 'task' : 'chat';
     if (body.work_dir !== undefined) patch.work_dir = body.work_dir ? task.checkWorkDir(body.work_dir) : null;
   }
+  // Permessi della chat: null = torna ai predefiniti. Valgono dal prossimo messaggio.
+  if (body.perms !== undefined) {
+    if (body.perms === null) patch.perms = null;
+    else {
+      const cur = perms.forChat(db.getChat(id), db.getSettings());
+      const next = { ...cur, ...perms.clean(body.perms) };
+      delete next.custom;
+      patch.perms = JSON.stringify(next);
+    }
+  }
   const chat = db.updateChat(id, patch);
   chatUpdated(chat);
-  return chat;
+  return { ...chat, perms_effective: perms.forChat(chat, db.getSettings()) };
+});
+// Risposta a una richiesta di permesso: accept (una volta) · session (per questa risposta / chat) · always (regola) · decline
+route('POST', '/api/chats/:id/approvals/:aid', ({ id, aid, body }) => {
+  const job = running.get(id);
+  const p = job?.approvals.get(aid);
+  if (!p) throw Object.assign(new Error('Questa richiesta non è più in attesa'), { status: 404 });
+  return resolveApproval(id, job, p, body);
 });
 // File della cartella di lavoro di un task, e apertura con l'app predefinita del Mac o nel Finder
 function workDirOf(id) {
@@ -253,6 +281,7 @@ route('POST', '/api/chats/:id/open', ({ id, body }) => {
 });
 route('POST', '/api/chats/:id/stop', ({ id }) => { running.get(id)?.ctrl.abort(); return { ok: true }; });
 route('GET', '/api/busy', () => [...running.keys()]);
+route('GET', '/api/waiting', () => [...running.entries()].filter(([, j]) => j.approvals.size).map(([id]) => id));
 route('DELETE', '/api/chats/:id', ({ id }) => { running.get(id)?.ctrl.abort(); db.deleteChat(id); broadcast('chat-deleted', { id }); return { ok: true }; });
 route('POST', '/api/chats/:id/summarize', async ({ id }) => {
   const chat = await ai.summarizeChat(id, db.getSettings());
@@ -293,12 +322,13 @@ async function handleMessage(req, res, chatId) {
   let clientGone = false;
   res.on('close', () => { clientGone = true; });
   const emit = (type, data) => { if (!clientGone) res.write(`data: ${JSON.stringify({ type, data })}\n\n`); };
-  const job = { ctrl: new AbortController(), acc: '', steps: new Map() };
+  const job = { ctrl: new AbortController(), acc: '', steps: new Map(), approvals: new Map() };
   running.set(chatId, job);
   setBusy(chatId, true);
 
   db.addMessage(chatId, 'user', text);
   const s = db.getSettings();
+  const chatPerms = perms.forChat(chat, s);
   const extra = [chat.seed_context, chat.use_neighbor_context ? ai.neighborContext(chatId, body.boardId) : ''].filter(Boolean).join('\n\n');
   // Modalità Esegui: cartella di lavoro (creata al primo messaggio) e fotografia dei file, per sapere poi cosa è stato prodotto
   let dir = null, before = null;
@@ -326,7 +356,8 @@ async function handleMessage(req, res, chatId) {
     const out = await streamChat({
       prompt: text, sessionId: chat.sdk_session_id,
       extraSystem: extra, settings: s, signal: job.ctrl.signal,
-      task: dir ? { dir } : null, wasTask: !!chat.work_dir,
+      task: dir ? { dir } : null, wasTask: !!chat.work_dir, perms: chatPerms,
+      onApproval: (req) => askApproval(chatId, job, req),
       onDelta: (d) => { job.acc += d; emit('delta', d); broadcast('chat-delta', { chatId, d, len: job.acc.length }); },
       onStep: (step) => { job.steps.set(step.id, step); broadcast('chat-step', { chatId, step }); },
     });
@@ -349,10 +380,107 @@ async function handleMessage(req, res, chatId) {
     } catch (e2) { console.error('[chat] errore nel salvare la risposta:', e2.message); }
     emit('error', stopped ? 'Interrotto' : String(e.message || e));
   } finally {
+    for (const [aid, p] of job.approvals) { p.resolve('cancel'); broadcast('chat-approval-done', { chatId, id: aid }); }
+    job.approvals.clear();
     running.delete(chatId);
     setBusy(chatId, false);
+    broadcast('chat-waiting', { chatId, waiting: false });
     if (!clientGone) res.end();
   }
+}
+
+// ---------- Richieste di permesso (comandi, file, accessi in più, browser, domande) ----------
+// "Per questa chat": comandi e strumenti consentiti finché chatStorm resta aperto (Codex lo ricorderebbe solo per una risposta)
+const chatAllow = new Map();                              // chatId → { rules: [{prefix}], exact: Set, tools: Set }
+const allowOf = (id) => { if (!chatAllow.has(id)) chatAllow.set(id, { rules: [], exact: new Set(), tools: new Set() }); return chatAllow.get(id); };
+const toolKey = (r) => `${r.server || ''}/${r.tool || ''}`;
+const shellOf = (c = '') => String(c).replace(/^(?:\/bin\/)?(?:ba|z)?sh -l?c (['"])([\s\S]*)\1$/, '$2');
+function askApproval(chatId, job, req) {
+  if (job.ctrl.signal.aborted) return Promise.resolve('cancel');
+  const s = db.getSettings();
+  const mine = chatAllow.get(chatId);
+  if (req.type === 'command') {
+    const rule = perms.allowedBy(s.allowedCommands, req.command);
+    if (rule) {                                           // "consentito sempre": niente domanda, ma resta traccia nei passi
+      noteStep(chatId, job, { text: `Consentito in automatico (regola «${rule.prefix.join(' ')}»)`, ok: true, detail: shellOf(req.command), verdict: 'rule', what: 'command', rule: rule.prefix });
+      return Promise.resolve('accept');
+    }
+    const own = mine && (perms.allowedBy(mine.rules, req.command) || (mine.exact.has(req.command) && { prefix: [] }));
+    if (own) {
+      noteStep(chatId, job, { text: own.prefix.length ? `Consentito per questa chat (regola «${own.prefix.join(' ')}»)` : 'Consentito per questa chat', ok: true, detail: shellOf(req.command), verdict: 'chat', what: 'command', rule: own.prefix });
+      return Promise.resolve('accept');
+    }
+  }
+  if (req.type === 'elicitation' && req.tool && mine?.tools.has(toolKey(req))) {
+    noteStep(chatId, job, { text: `Consentito per questa chat: ${req.tool}`, ok: true, detail: [req.tool, req.params?.url].filter(Boolean).join(' · '), verdict: 'chat', what: 'elicitation' });
+    return Promise.resolve('accept');
+  }
+  const aid = Math.random().toString(36).slice(2, 10);
+  const approval = { id: aid, chatId, createdAt: Date.now(), ...req,
+    rule: req.type === 'command' ? perms.suggestRule(req.command, req.amendment) : null };
+  delete approval.amendment;
+  return new Promise((resolve) => {
+    job.approvals.set(aid, { approval, resolve });
+    broadcast('chat-approval', { chatId, approval });
+    broadcast('chat-waiting', { chatId, waiting: true });
+    // Stop mentre aspetta: la richiesta si chiude subito come annullata
+    job.ctrl.signal.addEventListener('abort', () => {
+      if (!job.approvals.delete(aid)) return;
+      resolve('cancel');
+      broadcast('chat-approval-done', { chatId, id: aid });
+      broadcast('chat-waiting', { chatId, waiting: job.approvals.size > 0 });
+    }, { once: true });
+  });
+}
+function noteStep(chatId, job, { text, ok, detail, verdict, what, rule = null }) {
+  const step = { id: `ap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, kind: 'approval', text, ok, verdict, what, rule,
+    detail: detail ? String(detail).slice(0, 300) : null };
+  job.steps.set(step.id, step);
+  broadcast('chat-step', { chatId, step });
+}
+const LABEL = { command: 'il comando', files: 'le modifiche ai file', permissions: 'l\'accesso richiesto', elicitation: 'l\'azione nel browser', question: 'la domanda' };
+function resolveApproval(chatId, job, p, body = {}) {
+  const a = p.approval;
+  let decision = ['accept', 'session', 'always', 'decline'].includes(body.decision) ? body.decision : 'decline';
+  let result;
+  if (a.type === 'question') {
+    result = body.answers && typeof body.answers === 'object' ? body.answers : {};
+    decision = Object.keys(result).length ? 'accept' : 'decline';
+  } else if (decision === 'always' && a.type === 'command' && a.rule) {
+    const s = db.getSettings();
+    const rules = JSON.parse(s.allowedCommands || '[]');
+    if (!rules.some(r => r.prefix.join(' ') === a.rule.join(' '))) rules.push({ prefix: a.rule, added: Date.now() });
+    db.saveSettings({ allowedCommands: JSON.stringify(rules) });
+    broadcast('settings', {});
+    result = 'accept';
+  } else if (decision === 'session') {
+    result = 'acceptForSession';
+    if (a.type === 'command') { const m = allowOf(chatId); if (a.rule) m.rules.push({ prefix: a.rule }); else m.exact.add(a.command); }
+    if (a.type === 'elicitation' && a.tool) allowOf(chatId).tools.add(toolKey(a));
+    if (a.type === 'permissions') {                       // "per questa chat": lo ricordo nei permessi della chat
+      const chat = db.getChat(chatId);
+      if (chat) {
+        const cur = perms.forChat(chat, db.getSettings()); delete cur.custom;
+        if (a.permissions?.network?.enabled) cur.network = true;
+        const write = a.permissions?.fileSystem?.write || [];
+        for (const d of write) { try { cur.dirs = [...new Set([...(cur.dirs || []), task.checkWorkDir(d)])]; } catch {} }
+        chatUpdated(db.updateChat(chatId, { perms: JSON.stringify(cur) }));
+      }
+    }
+  } else result = decision === 'accept' || decision === 'always' ? 'accept' : 'decline';
+  const ok = a.type === 'question' ? decision === 'accept' : result !== 'decline';
+  const what = a.type === 'command' ? shellOf(a.command) : null;
+  noteStep(chatId, job, {
+    text: ok ? (decision === 'always' ? `Consentito sempre: «${a.rule.join(' ')}»` : decision === 'session' ? `Consentito per questa chat: ${LABEL[a.type] || 'la richiesta'}`
+      : `Consentito: ${LABEL[a.type] || 'la richiesta'}`) : `Rifiutato: ${LABEL[a.type] || 'la richiesta'}`,
+    ok, detail: what || (a.type === 'question' && ok && !a.questions?.some(q => q.secret) ? Object.values(result).join(', ') : null) || (a.tool ? [a.tool, a.params?.url].filter(Boolean).join(' · ') : null) || a.message || a.reason || null,
+    verdict: !ok ? 'decline' : decision, what: a.type, rule: decision === 'always' ? a.rule : null,
+  });
+  job.approvals.delete(a.id);
+  p.resolve(result);
+  broadcast('chat-approval-done', { chatId, id: a.id });
+  broadcast('chat-waiting', { chatId, waiting: job.approvals.size > 0 });
+  return { ok: true };
 }
 
 // ---------- Server ----------

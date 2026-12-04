@@ -31,6 +31,9 @@ export const api = {
   deleteChat: (id) => req('DELETE', `/api/chats/${id}`),
   stopChat: (id) => req('POST', `/api/chats/${id}/stop`),
   busy: () => req('GET', '/api/busy'),
+  waiting: () => req('GET', '/api/waiting'),
+  /** Risposta a una richiesta di permesso: { decision: accept|always|session|decline } oppure { answers }. */
+  approve: (id, aid, body) => req('POST', `/api/chats/${id}/approvals/${aid}`, body),
   summarize: (id) => req('POST', `/api/chats/${id}/summarize`),
   icon: (id, refreshPrompt, mode) => req('POST', `/api/chats/${id}/icon`, { refreshPrompt, mode }),
   files: (id) => req('GET', `/api/chats/${id}/files`),

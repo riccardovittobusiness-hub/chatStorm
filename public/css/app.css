@@ -595,3 +595,89 @@ body.in-app.chat-full .cp-head > * { -webkit-app-region: no-drag; }
 body.chat-full #cp-input { min-height: 72px; }
 
 fieldset .custom-model { margin-top: 4px; }
+
+/* ---------- Permessi (modalità Esegui) ---------- */
+#cp-perms { flex: none; display: inline-flex; align-items: center; gap: 5px; color: var(--ink); position: relative; }
+#cp-perms .sh { width: 12px; height: 14px; background: currentColor; flex: none;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 14'%3E%3Cpath d='M6 .5 11 2.4v4.1c0 3.2-2.1 5.7-5 6.9C3.1 12.2 1 9.7 1 6.5V2.4z'/%3E%3C/svg%3E") center/contain no-repeat;
+          mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 14'%3E%3Cpath d='M6 .5 11 2.4v4.1c0 3.2-2.1 5.7-5 6.9C3.1 12.2 1 9.7 1 6.5V2.4z'/%3E%3C/svg%3E") center/contain no-repeat; }
+#cp-perms[data-level="risky"] { color: var(--danger); }
+#cp-perms[data-level="free"] { color: #A15C00; }
+#cp-perms.custom::after { content: ''; position: absolute; top: 3px; right: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--blu); }
+.cp-folder #cp-perms { margin-left: auto; }
+
+.pm { display: flex; flex-direction: column; gap: 12px; }
+.pm-sec { display: flex; flex-direction: column; gap: 6px; }
+.pm-h { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+.pm-sub { font-size: 12.5px; font-weight: 600; margin-top: 4px; }
+.pm-opt { align-items: flex-start; padding: 7px 9px; border: 1px solid var(--line-2); border-radius: 12px; cursor: pointer; transition: border-color .2s, background .2s; }
+.pm-opt:has(input:checked) { border-color: var(--blu); background: var(--sel-soft); }
+.pm-opt input { margin-top: 3px; }
+.pm-opt span { display: flex; flex-direction: column; gap: 1px; }
+.pm-opt b { font-size: 13px; font-weight: 600; }
+.pm-opt small { font-size: 12px; line-height: 1.35; }
+.pm-warn { margin: 0; padding: 8px 11px; border-radius: 11px; background: #FDECEA; color: #A32E26; font-size: 12.5px; line-height: 1.4; }
+.pm-note { margin: 0 0 0 23px; font-size: 12px; color: var(--muted); line-height: 1.4; }
+.pm-dirs, .pm-rules { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.pm-dirs li, .pm-rules li { display: flex; align-items: center; gap: 7px; font-size: 12.5px; padding: 3px 4px 3px 9px; border-radius: 9px; background: var(--fondo); min-width: 0; }
+.pm-dirs li .p { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pm-rules li code { flex: 1; background: none; padding: 0; }
+.pm-dirs li.none, .pm-rules li.none { background: none; color: var(--muted); padding-left: 0; }
+.pm-dirs button, .pm-rules button { padding: 1px 8px; font-size: 12px; color: var(--muted); }
+.pm-add { align-self: flex-start; font-size: 12.5px; color: var(--blu-testo); padding: 3px 8px; }
+.pm .check small { margin-left: 2px; }
+.pm-intro { margin: -8px 0 14px; color: var(--muted); font-size: 13px; }
+#perms-dialog { max-width: 560px; }
+#perms-dialog .err { margin: 10px 0 0; }
+.dialog-actions .grow { flex: 1; }
+#perms-dialog .dialog-actions { margin-top: 16px; }
+#perms-reset { color: var(--blu-testo); }
+
+/* richieste di permesso nella risposta in corso */
+.msg .approvals { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.msg .approvals:empty { display: none; }
+.ap { background: #fff; border: 1.5px solid var(--giallo); border-radius: 16px; padding: 11px 13px 12px; box-shadow: 0 10px 24px -18px rgba(27,27,57,.5); animation: pop .3s var(--e-ondata); }
+.ap.sending { opacity: .55; }
+.ap-h { display: flex; align-items: center; gap: 8px; }
+.ap-h b { font-size: 13.5px; }
+.ap-ico { flex: none; width: 24px; height: 20px; border-radius: 6px; background: var(--navy); color: var(--giallo); font: 700 11px/20px ui-monospace, Menlo, monospace; text-align: center; }
+.ap-b { display: flex; flex-direction: column; gap: 6px; margin: 7px 0 10px; font-size: 13px; }
+.ap-b:empty { display: none; }
+.ap-why { margin: 0; color: var(--grigio-testo); line-height: 1.4; }
+.ap-cmd { margin: 0; white-space: pre-wrap; max-height: 160px; font-size: 12px; }
+.ap-meta { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.ap-list { margin: 0; padding-left: 1.2em; font-size: 12.5px; }
+.ap-kv { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; }
+.ap-kv div { display: flex; gap: 8px; min-width: 0; }
+.ap-kv span { flex: none; color: var(--muted); min-width: 52px; }
+.ap-kv code { overflow-wrap: anywhere; }
+.ap-btns { display: flex; flex-wrap: wrap; gap: 6px; }
+.ap-btns button { font-size: 12.5px; padding: 5px 12px; }
+.ap-btns button.primary { padding-left: 11px; }
+.ap-btns button.no { color: var(--danger); margin-left: auto; }
+.ap-btns button.no:hover { background: #FDECEA; }
+.ap-q p { margin: 2px 0 6px; }
+.ap-qh { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+.ap-opts { display: flex; flex-wrap: wrap; gap: 6px; }
+.ap-opts button { font-size: 12.5px; padding: 5px 13px; }
+.ap-opts button.on { background: var(--ghiaccio); border-color: var(--blu); color: var(--blu-testo); font-weight: 600; }
+.ap-q input { width: 100%; }
+#cp-wait { display: flex; align-items: center; gap: 8px; padding: 7px 14px; background: #FFF7D9; border-top: 1px solid #F2DC8B; font-size: 12.5px; font-weight: 600; color: #6B4E00; }
+#cp-wait i { width: 8px; height: 8px; border-radius: 50%; background: var(--giallo); box-shadow: 0 0 0 3px rgba(255,210,63,.35); animation: busy-pulse 1.3s ease-in-out infinite; flex: none; }
+#cp-wait span { flex: 1; }
+#cp-wait button { font-size: 12px; padding: 2px 10px; color: var(--blu-testo); }
+.act.approval .ico { font: 700 11px var(--ui); }
+.act.approval.yes .ico { background: #E3F5EE; color: #0B7A5F; }
+.act.approval.no .ico { background: #FDECEA; color: var(--danger); }
+.act.approval code { font-size: 11.5px; color: var(--muted); }
+
+/* chat che aspettano un permesso: sulla mappa e nella lista */
+.item.chat.waiting::before { border-color: var(--blu); }
+.item.chat.waiting::after { content: '!'; position: absolute; left: -8px; top: -8px; width: 22px; height: 22px; border-radius: 50%; background: var(--blu); color: #fff;
+  font: 800 13px/22px var(--ui); text-align: center; box-shadow: 0 0 0 2px #fff; animation: pop .3s var(--e-molla); pointer-events: none; z-index: 2; }
+.wait-text { color: var(--navy); background: var(--giallo); padding: 0 6px; border-radius: 6px; font-weight: 700; }
+#toast button { margin-left: 4px; padding: 3px 11px; font-size: 12.5px; font-weight: 600; background: #fff; color: var(--navy); border: none; }
+/* nel pannello stretto il pulsante dei permessi è solo lo scudo (la descrizione è nel suggerimento); a tutto schermo anche il testo */
+body:not(.chat-full) #cp-perms span:last-child { display: none; }
+body:not(.chat-full) #cp-perms { padding: 4px 8px; }
+#cp-perms .sh { width: 13px; height: 15px; }

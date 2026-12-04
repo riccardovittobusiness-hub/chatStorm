@@ -62,6 +62,7 @@ if (!chatCols.has('provider')) db.exec("ALTER TABLE chats ADD COLUMN provider TE
 // Modalità Esegui: la chat lavora davvero in una cartella (comandi, file, ricerche) invece di fare solo brainstorming
 if (!chatCols.has('mode')) db.exec("ALTER TABLE chats ADD COLUMN mode TEXT NOT NULL DEFAULT 'chat'");     // 'chat' | 'task'
 if (!chatCols.has('work_dir')) db.exec('ALTER TABLE chats ADD COLUMN work_dir TEXT');                     // cartella di lavoro (percorso assoluto)
+if (!chatCols.has('perms')) db.exec('ALTER TABLE chats ADD COLUMN perms TEXT');                           // permessi propri della chat (JSON) o null = predefiniti
 const msgCols = new Set(db.prepare('PRAGMA table_info(messages)').all().map(c => c.name));
 if (!msgCols.has('meta')) db.exec('ALTER TABLE messages ADD COLUMN meta TEXT');                           // JSON: { steps, files } dei task
 
@@ -82,6 +83,12 @@ export const DEFAULT_SETTINGS = {
   webTools: 'true',                     // WebSearch/WebFetch nelle chat
   taskRoot: '',                         // dove nascono le cartelle dei task; vuoto = ~/Documents/chatStorm
   taskNetwork: 'false',                 // i comandi dei task possono usare internet (scaricare, installare)
+  // Permessi predefiniti delle chat Esegui (ogni chat può averne di suoi)
+  permCommands: 'ask',                  // ask: chiedi prima dei comandi · auto: chiedi solo per uscire dai limiti · never: non chiedere
+  permFiles: 'work',                    // work: cartella di lavoro · read: solo lettura · full: tutto il Mac
+  permDirs: '[]',                       // cartelle in più in cui i task possono scrivere (JSON)
+  permBrowser: 'false',                 // i task possono usare un browser (Chrome, via Playwright MCP)
+  allowedCommands: '[]',                // comandi "consentiti sempre": [{ prefix: ["npm","install"], added }]
   language: 'italiano',                 // lingua delle risposte (segue uiLang)
   uiLang: 'it',                         // lingua dell'interfaccia: 'it' | 'en'
 };
@@ -151,7 +158,7 @@ export function ensureDefaultBoard() {
 
 // ---------- Chat ----------
 const CHAT_FIELDS = `id, title, title_locked, summary, keywords, image_prompt, icon_path, icon_status, icon_error, icon_mode, badge, provider,
-  parent_chat_id, use_neighbor_context, msg_count, mode, work_dir, created_at, updated_at`;
+  parent_chat_id, use_neighbor_context, msg_count, mode, work_dir, perms, created_at, updated_at`;
 
 export function listChats() {
   return db.prepare(`SELECT ${CHAT_FIELDS} FROM chats ORDER BY updated_at DESC`).all();
@@ -171,7 +178,7 @@ export function createChat({ title, parentChatId, forkFromSession, seedContext, 
   return getChatPublic(id);
 }
 const UPDATABLE = new Set(['title', 'title_locked', 'summary', 'keywords', 'image_prompt', 'icon_path', 'icon_status', 'icon_error', 'icon_mode', 'badge', 'provider',
-  'sdk_session_id', 'fork_from_session', 'use_neighbor_context', 'msg_count', 'summarized_at_count', 'seed_context', 'mode', 'work_dir']);
+  'sdk_session_id', 'fork_from_session', 'use_neighbor_context', 'msg_count', 'summarized_at_count', 'seed_context', 'mode', 'work_dir', 'perms']);
 export function updateChat(id, patch) {
   const keys = Object.keys(patch).filter(k => UPDATABLE.has(k));
   if (!keys.length) return getChatPublic(id);

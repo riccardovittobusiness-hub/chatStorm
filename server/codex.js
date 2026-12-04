@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { DATA_DIR } from './db.js';
 import { nodeShimDir } from './task.js';
+import { appTurn, StartError } from './appserver.js';
 
 // Modelli disponibili in Codex con l'accesso ChatGPT (dal 14 ottobre 2026 gpt-5.5 è sostituito dalla famiglia 5.6)
 export const CODEX_MODELS = [
@@ -30,6 +31,14 @@ export function codexBinary() {
     const bin = join(dirname(platformPkg), 'vendor', TRIPLES[key], 'bin', 'codex');
     return existsSync(bin) ? bin : null;
   } catch { return null; }
+}
+/** Codex per "codex app-server" (le richieste di permesso), con le cartelle dei suoi programmi di supporto (rg). */
+function codexApp() {
+  if (process.env.CHATSTORM_CODEX_APP_PATH) return { bin: process.env.CHATSTORM_CODEX_APP_PATH, pathDirs: [] };   // solo per le prove
+  const bin = codexBinary();
+  if (!bin) return null;
+  const root = dirname(dirname(bin));
+  return { bin, pathDirs: [join(root, 'codex-path'), join(root, 'path')].filter(d => existsSync(d)) };
 }
 const authFile = () => join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json');
 function cleanEnv() {
@@ -81,9 +90,24 @@ async function loadSdk() {
   return sdkPromise;
 }
 
-function client(Codex) {
+function client(Codex, config) {
   // CHATSTORM_CODEX_PATH serve solo alle prove automatiche (un Codex finto); di norma resta vuoto
-  return new Codex({ env: cleanEnv(), codexPathOverride: process.env.CHATSTORM_CODEX_PATH || undefined });
+  return new Codex({ env: cleanEnv(), codexPathOverride: process.env.CHATSTORM_CODEX_PATH || undefined, ...(config ? { config } : {}) });
+}
+
+/**
+ * Browser per i task (Playwright MCP, con Chrome in una finestra a parte e un profilo suo): i file che produce
+ * (schermate, PDF) finiscono nella cartella di lavoro. Serve npx (Node.js installato sul computer).
+ * Con "chiedi prima" (solo con codex app-server) le azioni che aprono pagine o cambiano qualcosa chiedono conferma;
+ * altrimenti partono da sole (codex exec non può chiedere: le rifiuterebbe).
+ */
+function npxPath() {
+  const near = join(dirname(process.execPath), 'npx');
+  return existsSync(near) ? near : 'npx';
+}
+function browserServer(dir, ask = false) {
+  return { command: npxPath(), args: ['-y', '@playwright/mcp@latest', '--output-dir', join(dir, 'browser')],
+    startup_timeout_sec: 90, tool_timeout_sec: 180, default_tools_approval_mode: ask ? 'auto' : 'approve' };
 }
 
 // ---------- Stop affidabile ----------
@@ -135,11 +159,14 @@ async function eachEvent(thread, input, signal, onEvent) {
  * Brainstorming: cartella vuota in sola lettura. Esegui (task): la cartella di lavoro della chat, dove Codex può
  * scrivere; fuori da lì la sandbox di macOS gli impedisce di modificare file. Internet per i comandi solo se attivato.
  */
-function threadOptions(settings, task = null) {
-  const webSearchMode = settings.webTools === 'true' ? 'live' : 'disabled';
+function threadOptions(settings, task = null, perms = null) {
+  const web = perms ? perms.web : settings.webTools === 'true';
+  const webSearchMode = web ? 'live' : 'disabled';
   const o = task
-    ? { workingDirectory: task.dir, skipGitRepoCheck: true, sandboxMode: 'workspace-write', approvalPolicy: 'never',
-        networkAccessEnabled: settings.taskNetwork === 'true', webSearchMode }
+    ? { workingDirectory: task.dir, skipGitRepoCheck: true, approvalPolicy: 'never', webSearchMode,
+        sandboxMode: ({ full: 'danger-full-access', read: 'read-only' }[perms?.files]) || 'workspace-write',
+        networkAccessEnabled: perms ? !!perms.network : settings.taskNetwork === 'true',
+        ...(perms?.files !== 'read' && perms?.dirs?.length ? { additionalDirectories: perms.dirs } : {}) }
     : { workingDirectory: WORKDIR, skipGitRepoCheck: true, sandboxMode: 'read-only', approvalPolicy: 'never', webSearchMode };
   if (settings.codexModel) o.model = settings.codexModel;
   return o;
@@ -199,10 +226,10 @@ function friendly(e) {
  * Chat in streaming con Codex. Le istruzioni di brainstorming vanno nel primo messaggio del thread,
  * il contesto dalla mappa davanti a ogni messaggio.
  */
-export async function codexStream({ prompt, threadId, system, turnSystem, extraSystem, onDelta, onStep, signal, settings, task }) {
+export async function codexStream({ prompt, threadId, system, turnSystem, extraSystem, onDelta, onStep, signal, settings, task, perms }) {
   const { Codex } = await loadSdk();
-  const codex = client(Codex);
-  const opts = threadOptions(settings, task);
+  const codex = client(Codex, task && perms?.browser ? { mcp_servers: { browser: browserServer(task.dir) } } : null);
+  const opts = threadOptions(settings, task, task ? perms : null);
   const thread = threadId ? codex.resumeThread(threadId, opts) : codex.startThread(opts);
   const parts = [];
   if (!threadId) parts.push(`<istruzioni>\n${system}\n</istruzioni>`);
@@ -249,3 +276,28 @@ export async function codexOneShot(prompt, settings, system) {
   } catch (e) { throw e?.aborted ? new Error('Codex non ha risposto in tempo') : friendly(e); }
   finally { clearTimeout(timer); }
 }
+
+/**
+ * Task con le richieste di permesso: usa "codex app-server". Se Codex server non parte lancia StartError,
+ * così chi chiama può ripiegare su codexStream (senza richieste, entro gli stessi limiti).
+ */
+export async function codexAppStream({ prompt, threadId, system, turnSystem, extraSystem, onDelta, onStep, onApproval, signal, settings, task, perms }) {
+  const found = codexApp();
+  if (!found) throw new StartError('programma Codex non trovato');
+  const parts = [];
+  if (turnSystem) parts.push(turnSystem);
+  if (extraSystem) parts.push(`<contesto_dalla_mappa>\n${extraSystem}\n</contesto_dalla_mappa>`);
+  parts.push(prompt);
+  const withSystem = [`<istruzioni>\n${system}\n</istruzioni>`, ...parts].join('\n\n');   // per una conversazione nuova
+  const config = { web_search: perms.web ? 'live' : 'disabled' };
+  if (perms.browser) for (const [k, v] of Object.entries(browserServer(task.dir, perms.commands === 'ask'))) config[`mcp_servers.browser.${k}`] = v;
+  try {
+    return await appTurn({ bin: found.bin, pathDirs: found.pathDirs, env: cleanEnv(), threadId, dir: task.dir,
+      input: threadId ? parts.join('\n\n') : withSystem, inputNew: withSystem,
+      perms, config, model: settings.codexModel || null, signal, onDelta, onStep, onApproval });
+  } catch (e) {
+    if (e instanceof StartError || e?.aborted) throw e;
+    throw friendly(e);
+  }
+}
+export { StartError };

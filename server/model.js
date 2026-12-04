@@ -1,6 +1,6 @@
 // Ponte verso il modello: ChatGPT tramite il Codex SDK di OpenAI (usa il login ChatGPT di Codex sul tuo computer).
 // Con --mock risponde con testo simulato: utile per provare l'interfaccia.
-import { codexStream, codexOneShot } from './codex.js';
+import { codexStream, codexOneShot, codexAppStream, StartError } from './codex.js';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -28,11 +28,22 @@ Ora sei di nuovo in modalità brainstorming: ragiona con l'utente senza eseguire
  * Chat in streaming.
  * @returns {Promise<{text: string, sessionId: string|null}>}
  */
-export async function streamChat({ prompt, sessionId, extraSystem, settings, onDelta, onStep, signal, task = null, wasTask = false }) {
-  if (MOCK) return task ? mockTask(prompt, task.dir, onDelta, onStep, signal) : mockStream(prompt, extraSystem, onDelta, signal);
+export async function streamChat({ prompt, sessionId, extraSystem, settings, onDelta, onStep, onApproval, signal, task = null, wasTask = false, perms = null }) {
+  if (MOCK) return task ? mockTask(prompt, task.dir, onDelta, onStep, signal, perms, onApproval) : mockStream(prompt, extraSystem, onDelta, signal);
   const turnSystem = task ? TASK_TURN(settings.language, task.dir) : (wasTask && sessionId ? CHAT_TURN_AFTER_TASK : '');
-  return codexStream({ prompt, threadId: sessionId, system: BASE_SYSTEM(settings.language), turnSystem, extraSystem,
-    onDelta, onStep, signal, settings, task });
+  const args = { prompt, threadId: sessionId, system: BASE_SYSTEM(settings.language), turnSystem, extraSystem, onDelta, onStep, signal, settings, task, perms };
+  // Con le richieste di permesso serve Codex in modalità server; se non parte, lavoro senza chiedere ma entro gli stessi limiti
+  // (mai con l'accesso a tutto il Mac: lì senza conferme non si parte).
+  if (task && perms && perms.commands !== 'never') {
+    try { return await codexAppStream({ ...args, onApproval }); }
+    catch (e) {
+      if (!(e instanceof StartError) || signal?.aborted) throw e;
+      if (perms.files === 'full') throw new Error(`Le richieste di permesso non sono partite (${e.message}). Con l'accesso a tutto il Mac non lavoro senza chiedere: cambia i permessi della chat e riprova.`);
+      onStep?.({ id: 'no-approvals', kind: 'error', message: `Le richieste di permesso non sono partite (${e.message}). Ho lavorato senza chiedere, entro i limiti scelti.` });
+      return codexStream({ ...args, perms: { ...perms, commands: 'never' } });
+    }
+  }
+  return codexStream(args);
 }
 
 /** Chiamata singola senza strumenti né sessione, per riassunti e strumenti della mappa. */
@@ -72,7 +83,7 @@ async function mockStream(prompt, extraSystem, onDelta, signal) {
 }
 
 /** Task simulato: piano, ricerca, comandi e un file vero nella cartella di lavoro, per provare l'interfaccia. */
-async function mockTask(prompt, dir, onDelta, onStep, signal) {
+async function mockTask(prompt, dir, onDelta, onStep, signal, perms = null, onApproval = null) {
   const wait = (ms) => sleep(Number(process.env.CANVAS_MOCK_DELAY || 12) * ms / 12);
   const stop = () => { if (signal?.aborted) throw new Error('Interrotto'); };
   const plan = ['Capire cosa serve', 'Cercare le informazioni', 'Scrivere il documento', 'Controllare il risultato'];
@@ -85,6 +96,24 @@ async function mockTask(prompt, dir, onDelta, onStep, signal) {
   planStep(2);
   onStep?.({ id: 'cmd-1', kind: 'cmd', command: 'ls -la', status: 'in_progress', exit: null, output: '' }); await wait(300); stop();
   onStep?.({ id: 'cmd-1', kind: 'cmd', command: 'ls -la', status: 'completed', exit: 0, output: 'total 0\ndrwxr-xr-x  2 utente  staff  64 .\n' });
+  // richieste di permesso simulate (come quelle di Codex server)
+  if (perms && perms.commands !== 'never' && onApproval) {
+    const ask = async (step, req) => {
+      onStep?.({ ...step, status: 'in_progress' });
+      const d = await onApproval(req); stop();
+      if (d === 'cancel') throw new Error('Interrotto');
+      const ok = d === 'accept' || d === 'acceptForSession';
+      onStep?.({ ...step, status: ok ? 'completed' : 'failed', declined: !ok, exit: ok ? 0 : null, output: ok ? (step.output || '') : '' });
+      return ok;
+    };
+    await ask({ id: 'cmd-npm', kind: 'cmd', command: 'npm install marked', output: 'added 1 package in 1s\n' },
+      { type: 'command', command: '/bin/zsh -lc \'npm install marked\'', cwd: dir, reason: 'Serve una libreria per convertire il Markdown', amendment: ['npm', 'install'] });
+    if (/#internet/.test(prompt)) await onApproval({ type: 'permissions', cwd: dir, reason: 'Devo scaricare i dati aggiornati', permissions: { network: { enabled: true }, fileSystem: null } });
+    if (/#browser/.test(prompt)) await onApproval({ type: 'elicitation', server: 'browser', message: 'Allow the browser MCP server to run tool "browser_navigate"?', tool: 'browser_navigate', params: { url: 'https://example.com' }, canSession: true });
+    if (/#domanda/.test(prompt)) await onApproval({ type: 'question', questions: [{ id: 'q1', header: 'Formato', question: 'In che formato vuoi il report?', options: ['Markdown', 'HTML'] }] });
+    if (/#fuori/.test(prompt)) await onApproval({ type: 'files', reason: 'Devo aggiornare un file fuori dalla cartella', grantRoot: '/Users/utente/Progetti', changes: [{ path: '/Users/utente/Progetti/README.md', kind: 'update' }] });
+    stop();
+  }
   const name = 'risultato.md';
   writeFileSync(join(dir, name), `# Risultato simulato\n\nRichiesta: ${prompt}\n\n- Punto uno\n- Punto due\n`);
   writeFileSync(join(dir, 'dati.csv'), 'voce,valore,nota\nA,1,"prima, con virgola"\nB,2,seconda\nC,5,terza\n');

@@ -6,6 +6,7 @@ import { iconHTML } from './board.js';
 import { badgeOf, BADGE_COLORS, SHAPES, KINDS, initials } from './badge.js';
 import { t, tn, LANG } from './i18n.js';
 import { PREVIEW_LANGS } from './viewer.js';
+import { approvalHTML, approvalDecision, permsChip, permsTitle } from './perms.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s = '') => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -36,7 +37,26 @@ function stepRow(s) {
   }
   if (s.kind === 'tool') return `<div class="act tool"><span class="ico">${ICON.tool}</span><span class="tx">${esc(s.name)}${s.error ? ' · ' + esc(s.error) : ''}</span>${st}</div>`;
   if (s.kind === 'error') return `<div class="act error"><span class="ico">!</span><span class="tx">${esc(s.message)}</span></div>`;
+  if (s.kind === 'approval') {
+    const detail = s.detail ? ` <code>${esc(s.detail)}</code>` : '';
+    return `<div class="act approval ${s.ok ? 'yes' : 'no'}" title="${esc(s.detail || '')}"><span class="ico">${s.ok ? '✓' : '✕'}</span><span class="tx">${esc(verdictText(s))}${detail}</span></div>`;
+  }
   return '';
+}
+const WHAT = { command: 'il comando', files: 'le modifiche ai file', permissions: 'l\'accesso richiesto', elicitation: 'l\'azione nel browser', question: 'la domanda' };
+/** Testo di una decisione presa (o applicata da una regola) durante il lavoro. */
+function verdictText(s) {
+  const what = t(WHAT[s.what] || 'la richiesta'), rule = (s.rule || []).join(' ');
+  if (s.what === 'question') return t(s.ok ? 'Hai risposto' : 'Domanda saltata');
+  switch (s.verdict) {
+    case 'rule': return t('Consentito in automatico (regola «{rule}»)', { rule });
+    case 'chat': return rule ? t('Consentito in questa chat (regola «{rule}»)', { rule }) : t('Consentito in questa chat: {what}', { what });
+    case 'always': return t('Consentito sempre: «{rule}»', { rule });
+    case 'session': return s.what === 'files' ? t('Consentito per tutta la risposta: {what}', { what }) : t('Consentito in questa chat: {what}', { what });
+    case 'accept': return t('Consentito: {what}', { what });
+    case 'decline': return t('Rifiutato: {what}', { what });
+    default: return s.text || '';
+  }
 }
 function stepsHTML(steps, { live = false, thinking = null } = {}) {
   const plan = steps.filter(s => s.kind === 'plan').pop();
@@ -74,6 +94,7 @@ export class ChatPanel {
   constructor(o) {
     this.o = o; // { getBoardId, onOpenChange(chatId|null), onFork(chatId), onDelete(chatId), toast, chats }
     this.chatId = null; this.streaming = false; this.live = null;
+    this.approvals = new Map();                            // richieste di permesso in attesa per la chat aperta
     this.el = $('chat-panel'); this.list = $('cp-messages'); this.input = $('cp-input');
     $('cp-close').onclick = () => this.close();
     $('cp-expand').onclick = () => this.toggleFull();
@@ -94,6 +115,8 @@ export class ChatPanel {
     $('cp-folder-change').onclick = () => this.changeFolder();
     // file citati nei passi o prodotti dal task: clic per l'anteprima; "Apri" con l'app del Mac; "Finder" per mostrarli nella cartella
     this.list.addEventListener('click', (e) => {
+      const card = e.target.closest('.ap');
+      if (card) return this.answer(card, e.target);
       const tool = e.target.closest('.pre-tools button');
       if (tool) return this.codeTool(tool);
       const f = e.target.closest('[data-file]');
@@ -105,6 +128,11 @@ export class ChatPanel {
         .catch(err => this.o.toast(t('Non riesco ad aprire il file: {msg}', { msg: err.message }), { error: true, ms: 6000 }));
     });
     $('cp-files').onclick = () => this.showFiles();
+    $('cp-perms').onclick = () => this.o.onPerms?.(this.chatId);
+    $('cp-wait-go').onclick = () => this.list.querySelector('.ap')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    this.list.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && e.target.matches('.ap input')) { e.preventDefault(); this.answer(e.target.closest('.ap'), e.target.closest('.ap').querySelector('[data-d="answer"]')); }
+    });
     $('cp-info-toggle').onclick = () => { const hide = !$('cp-info').hidden; $('cp-info').hidden = hide; if (!hide) this.renderIconEditor(); };
     $('cp-fork').onclick = () => this.o.onFork(this.chatId);
     $('cp-delete').onclick = () => this.o.onDelete(this.chatId);
@@ -197,10 +225,61 @@ export class ChatPanel {
       $('cp-folder-open').title = dir ? `${this.pretty(dir)}\n${t('Apri la cartella nel Finder')}` : t('La cartella nasce con il primo messaggio');
       $('cp-folder-open').classList.toggle('pending', !dir);
       $('cp-files').hidden = !dir;
+      this.renderPerms(c);
     }
     this.input.placeholder = task ? t('Descrivi il compito. ChatGPT fa un piano, esegue i passi e crea i file nella cartella.')
       : t('Scrivi a ChatGPT. Invio per inviare, Shift+Invio per andare a capo.');
     if (!this.streaming) $('cp-send').textContent = t(task ? 'Esegui' : 'Invia');
+  }
+
+  renderPerms(c = this.o.chats.get(this.chatId)) {
+    const p = c?.perms_effective, chip = permsChip(p), b = $('cp-perms');
+    b.querySelector('span:last-child').textContent = chip.text;
+    b.dataset.level = chip.level;
+    b.classList.toggle('custom', !!p?.custom);
+    b.title = `${permsTitle(p, (x) => this.pretty(x))}\n\n${t('Clic per cambiarli')}`;
+  }
+
+  // ---------- Richieste di permesso ----------
+  /** Una richiesta nuova (evento del motore) per la chat aperta. */
+  onApproval({ chatId, approval }) {
+    if (chatId !== this.chatId || !approval) return;
+    if (!this.live) { if (!this.streaming) { this.reload(chatId).catch(() => {}); return; } this.startLive(chatId, ''); }
+    this.approvals.set(approval.id, approval);
+    this.paintApprovals(true);
+  }
+  onApprovalDone({ chatId, id }) {
+    if (chatId !== this.chatId || !this.approvals.delete(id)) return;
+    this.paintApprovals();
+  }
+  paintApprovals(scroll = false) {
+    const box = this.live?.el.querySelector('.approvals');
+    if (box) {
+      for (const el of box.querySelectorAll('.ap')) if (!this.approvals.has(el.dataset.aid)) el.remove();
+      for (const a of this.approvals.values()) {
+        if (box.querySelector(`[data-aid="${CSS.escape(a.id)}"]`)) continue;
+        box.insertAdjacentHTML('beforeend', approvalHTML(a, { pretty: (p) => this.pretty(p) }));
+        const card = box.lastElementChild;
+        if (scroll) setTimeout(() => { card.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); card.querySelector('input')?.focus(); }, 60);
+      }
+    }
+    $('cp-wait').hidden = !this.approvals.size;
+    $('cp-wait-text').textContent = this.approvals.size > 1 ? t('ChatGPT aspetta {n} tue risposte', { n: this.approvals.size }) : t('ChatGPT aspetta la tua risposta');
+  }
+  async answer(card, target) {
+    if (card.classList.contains('sending')) return;
+    const body = target && approvalDecision(card, target);
+    if (!body) return;
+    const id = this.chatId, aid = card.dataset.aid;
+    card.classList.add('sending');
+    card.querySelectorAll('button, input').forEach(b => { b.disabled = true; });
+    try {
+      await api.approve(id, aid, body);
+      if (body.decision === 'always') this.o.toast(t('Fatto: i comandi che iniziano così ora partono senza chiedere. Li trovi in Impostazioni, Permessi.'), { ms: 5500 });
+    } catch (e) {
+      if (!/non .*attesa|404/i.test(e.message)) this.o.toast(t('Risposta non inviata: {msg}', { msg: e.message }), { error: true, ms: 6000 });
+      if (this.chatId === id) { this.approvals.delete(aid); this.paintApprovals(); }
+    }
   }
 
   async regenIcon(refreshPrompt, mode = 'svg') {
@@ -287,7 +366,7 @@ export class ChatPanel {
   }
 
   async open(chatId) {
-    if (chatId !== this.chatId) this.pane = null;
+    if (chatId !== this.chatId) { this.pane = null; this.approvals.clear(); $('cp-wait').hidden = true; }
     this.chatId = chatId;
     this.live = null;
     this.el.hidden = false;
@@ -300,13 +379,16 @@ export class ChatPanel {
   async reload(chatId = this.chatId) {
     const data = await api.chat(chatId);
     if (this.chatId !== chatId) return;
-    const { messages, busy, partial, steps, task_root, ...chat } = data;
+    const { messages, busy, partial, steps, task_root, approvals, ...chat } = data;
     if (task_root) this.taskRoot = task_root;
     this.o.chats.set(chatId, { ...this.o.chats.get(chatId), ...chat });
+    this.approvals = new Map((busy ? approvals || [] : []).map(a => [a.id, a]));
     this.renderHeader();
     this.renderMessages(messages);
     this.live = null;
     if (busy) this.startLive(chatId, partial || '', steps || []);
+    this.paintApprovals();
+    if (this.approvals.size) setTimeout(() => this.list.querySelector('.ap')?.scrollIntoView({ block: 'center' }), 80);   // la richiesta in attesa va vista subito
     this.setStreaming(!!busy);
   }
   /** La risposta continua in background: chiudere il pannello non la interrompe. */
@@ -320,6 +402,7 @@ export class ChatPanel {
     this.toggleFull(false);
     this.chatId = null;
     this.live = null;
+    this.approvals.clear(); $('cp-wait').hidden = true;
     this.el.hidden = true;
     document.body.classList.remove('chat-open');
     this.o.onOpenChange(null);
@@ -396,12 +479,13 @@ export class ChatPanel {
     const empty = this.list.querySelector('.empty-chat'); if (empty) empty.remove();
     const el = document.createElement('div');
     el.className = 'msg assistant live';
-    el.innerHTML = '<div class="steps"></div><div class="txt"></div>';
+    el.innerHTML = '<div class="steps"></div><div class="approvals"></div><div class="txt"></div>';
     this.list.appendChild(el);
     const thinking = steps.filter(s => s.kind === 'think').pop()?.text || null;
     this.live = { chatId, text, el, steps: new Map(steps.filter(s => s.kind !== 'think').map(s => [s.id, s])), thinking };
     this.paintSteps();
     this.paintLive(true);
+    this.paintApprovals();
   }
   /** Un passo del lavoro in corso (piano, comando, ricerca, file): arriva dagli eventi del motore. */
   onStep({ chatId, step }) {
@@ -474,6 +558,7 @@ export class ChatPanel {
   /** Torna allo stato di riposo senza aspettare il motore (quando non risponde). */
   forceIdle(msg) {
     this.live?.el.remove(); this.live = null;
+    this.approvals.clear(); this.paintApprovals();
     this.setStreaming(false);
     if (msg) this.o.toast(msg, { error: true, ms: 10000 });
   }
