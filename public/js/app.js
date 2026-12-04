@@ -759,6 +759,7 @@ async function init() {
   for (const id of await api.busy().catch(() => [])) busyChats.add(id);
   board.render(); renderChatList();
   if (!status.mock) startupChecks(status);
+  let motorUp = true;
   api.events((ev) => {
     if (ev.type === 'chat-delta') panel.onDelta(ev.data);
     if (ev.type === 'chat-step') panel.onStep(ev.data);
@@ -774,6 +775,10 @@ async function init() {
       if (panel.chatId === ev.data.id) panel.close();
       renderChatList();
     }
+  }, (up) => {
+    // il motore non risponde: niente pannelli bloccati su "Stop"; quando torna, ricarico lo stato
+    if (!up && motorUp) { motorUp = false; busyChats.clear(); board.render(); renderChatList(); panel.onMotorDown(); }
+    else if (up && !motorUp) { motorUp = true; if (panel.chatId) panel.reload().catch(() => {}); }
   });
   window.addEventListener('beforeunload', () => {
     if (!saveTimer) return;

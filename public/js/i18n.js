@@ -213,5 +213,6 @@ const EN = {
   'Cosa devo fare?': 'What should I do?',
   'Descrivi il risultato che ti serve. ChatGPT fa un piano, esegue comandi e ricerche e consegna i file nella cartella della chat. Può modificare solo quella cartella.':
     'Describe the result you need. ChatGPT makes a plan, runs commands and searches, and delivers the files in the chat\'s folder. It can only change that folder.',
+  'Il motore di chatStorm non risponde. Chiudi chatStorm (Cmd+Q) e riaprilo: le chat salvate restano.': 'The chatStorm engine is not responding. Quit chatStorm (Cmd+Q) and open it again: saved chats are kept.',
   'ChatGPT sta lavorando…': 'ChatGPT is working…', 'Esegui: questa chat lavora in una cartella': 'Execute: this chat works in a folder',
 };

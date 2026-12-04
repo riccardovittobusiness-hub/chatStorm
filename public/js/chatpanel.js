@@ -8,6 +8,7 @@ import { t, tn, LANG } from './i18n.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s = '') => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const MOTOR_DOWN = 'Il motore di chatStorm non risponde. Chiudi chatStorm (Cmd+Q) e riaprilo: le chat salvate restano.';
 const fmtSize = (n = 0) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 
 // ---------- Passi del lavoro (modalità Esegui) ----------
@@ -330,14 +331,17 @@ export class ChatPanel {
     this.addBubble('user', text);
     this.startLive(chatId, '');
     this.setStreaming(true);
+    const ctrl = this.sendCtrl = new AbortController();
     try {
       await this.o.beforeSend?.();
-      const chat = await api.sendMessage(chatId, text, this.o.getBoardId(), { onDelta: () => {} });
+      const chat = await api.sendMessage(chatId, text, this.o.getBoardId(), { onDelta: () => {}, signal: ctrl.signal });
       if (chat) { this.o.chats.set(chat.id, { ...this.o.chats.get(chat.id), ...chat }); this.o.onChatUpdated(chat); }
     } catch (e) {
-      if (e.message !== 'Interrotto') this.o.toast(t('Risposta non riuscita: {msg}', { msg: e.message }), { error: true, ms: 6000 });
+      if (e.message !== 'Interrotto' && !ctrl.signal.aborted) this.o.toast(t('Risposta non riuscita: {msg}', { msg: e.message }), { error: true, ms: 8000 });
     } finally {
-      if (this.chatId === chatId) await this.reload(chatId).catch(() => {});
+      if (this.sendCtrl === ctrl) this.sendCtrl = null;
+      // se il motore non risponde più, il pannello non deve restare bloccato su "Stop"
+      if (this.chatId === chatId) await this.reload(chatId).catch(() => this.forceIdle(t(MOTOR_DOWN)));
     }
   }
 
@@ -356,7 +360,7 @@ export class ChatPanel {
   /** Un passo del lavoro in corso (piano, comando, ricerca, file): arriva dagli eventi del motore. */
   onStep({ chatId, step }) {
     if (chatId !== this.chatId || !step) return;
-    if (!this.live) this.startLive(chatId, '');
+    if (!this.live) { if (!this.streaming) return; this.startLive(chatId, ''); }   // eventi in ritardo a risposta finita: li ignoro
     const l = this.live;
     if (step.kind === 'think') l.thinking = step.text;
     else { l.steps.set(step.id, step); if (step.kind !== 'plan') l.thinking = null; }
@@ -394,7 +398,7 @@ export class ChatPanel {
   }
   onDelta({ chatId, d, len }) {
     if (chatId !== this.chatId) return;
-    if (!this.live) this.startLive(chatId, '');
+    if (!this.live) { if (!this.streaming) return; this.startLive(chatId, ''); }
     const l = this.live;
     if (l.thinking) { l.thinking = null; this.paintSteps(); }          // arriva la risposta: il "sta pensando" sparisce
     if (len - d.length === l.text.length) { l.text += d; this.paintLive(); }
@@ -409,7 +413,26 @@ export class ChatPanel {
     if (busy) { if (!this.live) this.startLive(chatId, ''); this.setStreaming(true); }
     else setTimeout(() => { if (this.chatId === chatId) this.reload(chatId).catch(() => {}); }, 150);
   }
-  stop() { if (this.chatId) api.stopChat(this.chatId).catch(() => {}); }
+  /** Stop: lo chiedo al motore; se entro pochi secondi la risposta non si chiude (motore bloccato o spento), libero comunque il pannello. */
+  async stop() {
+    const id = this.chatId; if (!id) return;
+    let reached = true;
+    try { await api.stopChat(id); } catch { reached = false; }
+    setTimeout(() => {
+      if (this.chatId !== id || !this.streaming) return;
+      this.sendCtrl?.abort();
+      if (reached) this.reload(id).then(() => { if (this.streaming) this.forceIdle(); }).catch(() => this.forceIdle(t(MOTOR_DOWN)));
+      else this.forceIdle(t(MOTOR_DOWN));
+    }, reached ? 3000 : 200);
+  }
+  /** Torna allo stato di riposo senza aspettare il motore (quando non risponde). */
+  forceIdle(msg) {
+    this.live?.el.remove(); this.live = null;
+    this.setStreaming(false);
+    if (msg) this.o.toast(msg, { error: true, ms: 10000 });
+  }
+  /** Il motore si è spento o non risponde (lo segnala il canale degli eventi). */
+  onMotorDown() { if (this.streaming) this.forceIdle(t(MOTOR_DOWN)); }
   setStreaming(on) {
     this.streaming = on;
     const b = $('cp-send');

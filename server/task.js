@@ -1,7 +1,8 @@
 // Modalità Esegui: una chat può lavorare davvero in una cartella del Mac. Codex esegue comandi, scrive file e cerca
 // sul web dentro una sandbox che gli lascia modificare solo quella cartella (e i file temporanei).
 // Qui ci sono le cartelle di lavoro, l'elenco dei file prodotti e l'apertura nel Finder.
-import { mkdirSync, existsSync, statSync, readdirSync, writeFileSync, chmodSync, realpathSync } from 'node:fs';
+import { mkdirSync, existsSync, statSync, writeFileSync, chmodSync, realpathSync } from 'node:fs';
+import { mkdir, readdir, stat, access } from 'node:fs/promises';
 import { join, resolve, relative, isAbsolute, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
@@ -28,26 +29,30 @@ export function folderName(text = '', date = new Date()) {
   return name === day ? `${day} Task` : name;
 }
 
-/** Restituisce la cartella di lavoro della chat, creandola se manca (al primo messaggio in modalità Esegui). */
-export function ensureWorkDir(chat, firstText, settings) {
-  try { return makeWorkDir(chat, firstText, settings); } catch (e) {
+/**
+ * Restituisce la cartella di lavoro della chat, creandola se manca (al primo messaggio in modalità Esegui).
+ * Asincrona: se macOS chiede il permesso per Documenti, il motore intanto continua a rispondere (e lo Stop funziona).
+ */
+export async function ensureWorkDir(chat, firstText, settings) {
+  try { return await makeWorkDir(chat, firstText, settings); } catch (e) {
     if (e.code === 'EPERM' || e.code === 'EACCES') {
       throw httpError(403, 'macOS non permette a chatStorm di scrivere in questa cartella. Consentilo in Impostazioni di Sistema → Privacy e sicurezza → File e cartelle, oppure scegli un\'altra cartella con Cambia.');
     }
     throw e;
   }
 }
-function makeWorkDir(chat, firstText, settings) {
+const exists = (p) => access(p).then(() => true, () => false);
+async function makeWorkDir(chat, firstText, settings) {
   if (chat.work_dir) {
-    mkdirSync(chat.work_dir, { recursive: true });         // l'utente l'ha spostata o cancellata: la ricreo
+    await mkdir(chat.work_dir, { recursive: true });       // l'utente l'ha spostata o cancellata: la ricreo
     return chat.work_dir;
   }
   const root = taskRoot(settings);
-  mkdirSync(root, { recursive: true });
+  await mkdir(root, { recursive: true });
   const base = folderName(firstText);
   let dir = join(root, base);
-  for (let i = 2; existsSync(dir); i++) dir = join(root, `${base} (${i})`);
-  mkdirSync(dir, { recursive: true });
+  for (let i = 2; await exists(dir); i++) dir = join(root, `${base} (${i})`);
+  await mkdir(dir, { recursive: true });
   return dir;
 }
 
@@ -71,31 +76,33 @@ export function checkWorkDir(p) {
 const httpError = (status, msg) => Object.assign(new Error(msg), { status });
 
 const SKIP = new Set(['node_modules', '__pycache__', '.git', '.venv', 'venv', '.DS_Store']);
-/** File della cartella (fino a 4 livelli), dal più recente. */
-export function listFiles(dir, { max = 400, depth = 4 } = {}) {
+/** File della cartella (fino a 4 livelli), dal più recente. Asincrona, così una cartella grande non blocca il motore. */
+export async function listFiles(dir, { max = 400, depth = 4 } = {}) {
   const out = [];
-  const walk = (d, level) => {
+  const walk = async (d, level) => {
     if (out.length >= max * 4) return;
-    let entries; try { entries = readdirSync(d, { withFileTypes: true }); } catch { return; }
-    for (const e of entries) {
-      if (e.name.startsWith('.') || SKIP.has(e.name)) continue;
+    let entries; try { entries = await readdir(d, { withFileTypes: true }); } catch { return; }
+    const subdirs = [];
+    await Promise.all(entries.map(async (e) => {
+      if (e.name.startsWith('.') || SKIP.has(e.name)) return;
       const abs = join(d, e.name);
-      if (e.isDirectory()) { if (level < depth) walk(abs, level + 1); continue; }
-      if (!e.isFile()) continue;
-      try { const st = statSync(abs); out.push({ path: relative(dir, abs), size: st.size, mtime: Math.round(st.mtimeMs) }); } catch {}
-    }
+      if (e.isDirectory()) { if (level < depth) subdirs.push(abs); return; }
+      if (!e.isFile()) return;
+      try { const st = await stat(abs); out.push({ path: relative(dir, abs), size: st.size, mtime: Math.round(st.mtimeMs) }); } catch {}
+    }));
+    for (const sd of subdirs) await walk(sd, level + 1);
   };
-  if (dir && existsSync(dir)) walk(dir, 1);
+  if (dir && await exists(dir)) await walk(dir, 1);
   return out.sort((a, b) => b.mtime - a.mtime).slice(0, max);
 }
 
 /** Fotografia della cartella prima di un task, per capire dopo quali file sono nuovi o cambiati. */
-export function snapshot(dir) {
-  return new Map(listFiles(dir, { max: 5000 }).map(f => [f.path, `${f.size}:${f.mtime}`]));
+export async function snapshot(dir) {
+  return new Map((await listFiles(dir, { max: 5000 })).map(f => [f.path, `${f.size}:${f.mtime}`]));
 }
 /** File creati o modificati durante il task (anche quelli scritti da script e comandi, non solo dalle modifiche dirette). */
-export function changedFiles(dir, before) {
-  return listFiles(dir, { max: 5000 })
+export async function changedFiles(dir, before) {
+  return (await listFiles(dir, { max: 5000 }))
     .filter(f => before.get(f.path) !== `${f.size}:${f.mtime}`)
     .map(f => ({ path: f.path, size: f.size, kind: before.has(f.path) ? 'update' : 'add' }))
     .slice(0, 60);

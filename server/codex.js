@@ -1,8 +1,9 @@
 // Ponte verso ChatGPT tramite il Codex SDK di OpenAI. Codex viaggia dentro l'app: l'accesso si fa una volta
 // con il proprio account ChatGPT (pulsante "Accedi con ChatGPT") e resta nel computer, in ~/.codex.
-import { spawn } from 'node:child_process';
+import cp, { spawn } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, mkdirSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { DATA_DIR } from './db.js';
@@ -81,8 +82,55 @@ async function loadSdk() {
 }
 
 function client(Codex) {
-  return new Codex({ env: cleanEnv() });
+  // CHATSTORM_CODEX_PATH serve solo alle prove automatiche (un Codex finto); di norma resta vuoto
+  return new Codex({ env: cleanEnv(), codexPathOverride: process.env.CHATSTORM_CODEX_PATH || undefined });
 }
+
+// ---------- Stop affidabile ----------
+// Il kit di Codex, allo Stop, manda a Codex un SIGTERM e poi aspetta che chiuda il suo output. Se Codex non si
+// chiude (o un comando lanciato da lui tiene aperto l'output) l'attesa non finisce mai e la chat resta bloccata.
+// Per questo: 1) smetto subito di aspettare i suoi eventi; 2) ricordo i processi avviati per ogni risposta e,
+// se dopo qualche secondo sono ancora vivi, li chiudo con SIGKILL.
+const jobProcs = new AsyncLocalStorage();
+const realSpawn = cp.spawn;
+cp.spawn = function (...args) {
+  const child = realSpawn.apply(this, args);
+  jobProcs.getStore()?.add(child);
+  return child;
+};
+syncBuiltinESMExports();               // anche chi importa spawn come modulo ES (il kit di Codex) usa questa versione
+
+function killLater(procs, ms = 2500) {
+  setTimeout(() => {
+    for (const p of procs) if (p.exitCode === null && p.signalCode === null) { try { p.kill('SIGKILL'); } catch {} }
+  }, ms).unref();
+}
+
+/** Legge gli eventi di un turno di Codex; si interrompe subito allo Stop, anche se Codex non risponde più. */
+async function eachEvent(thread, input, signal, onEvent) {
+  const procs = new Set();
+  return jobProcs.run(procs, async () => {
+    const stopped = new Promise((_, reject) => {
+      if (!signal) return;
+      const fail = () => { killLater(procs); reject(Object.assign(new Error('Interrotto'), { aborted: true })); };
+      if (signal.aborted) fail(); else signal.addEventListener('abort', fail, { once: true });
+    });
+    stopped.catch(() => {});
+    const { events } = await thread.runStreamed(input, { signal });
+    const it = events[Symbol.asyncIterator]();
+    let finished = false;
+    try {
+      for (;;) {
+        const r = await Promise.race([it.next(), stopped]);
+        if (r.done) { finished = true; break; }
+        onEvent(r.value);
+      }
+    } finally {
+      if (!finished) { it.return?.().catch(() => {}); killLater(procs); }    // non aspetto: Codex si chiude quando può
+    }
+  });
+}
+
 /**
  * Brainstorming: cartella vuota in sola lettura. Esegui (task): la cartella di lavoro della chat, dove Codex può
  * scrivere; fuori da lì la sandbox di macOS gli impedisce di modificare file. Internet per i comandi solo se attivato.
@@ -133,9 +181,17 @@ export function toStep(item, evType, dir) {
     default: return null;
   }
 }
+/** Errori di Codex in parole chiare, con il dettaglio originale per capire cosa è successo. */
 function friendly(e) {
+  if (e?.aborted) return e;
   const m = String(e?.message || e);
-  if (/log ?in|auth|unauthori[sz]ed|401/i.test(m)) return new Error('chatStorm non è collegato al tuo account ChatGPT. Apri Impostazioni, premi "Accedi con ChatGPT" e riprova.');
+  const exit = m.match(/^Codex Exec exited with (code \S+|signal \S+):\s*([\s\S]*)$/);
+  const raw = (exit ? exit[2] : m).trim();
+  const lines = raw.split('\n').map(l => l.trim()).filter(l => l && !/^warning/i.test(l));
+  const detail = (lines.find(l => /error|errore/i.test(l)) || lines.at(-1) || raw).slice(0, 220);
+  if (/not logged in|codex login|log ?in (?:again|to)|sign in (?:again|with)|unauthori[sz]ed|\b401\b|refresh[_ ]token|token (?:has )?expired|auth\.json/i.test(raw))
+    return new Error(`chatStorm non è collegato al tuo account ChatGPT, o l'accesso è scaduto. Apri Impostazioni, premi "Accedi con ChatGPT" e riprova. Dettaglio: ${detail}`);
+  if (exit) return new Error(`Codex si è chiuso con un errore (${exit[1]})${detail ? `: ${detail}` : ''}`);
   return e instanceof Error ? e : new Error(m);
 }
 
@@ -157,8 +213,7 @@ export async function codexStream({ prompt, threadId, system, turnSystem, extraS
   let text = '', tid = threadId || null;
   const seen = new Map();
   try {
-    const { events } = await thread.runStreamed(parts.join('\n\n'), { signal });
-    for await (const ev of events) {
+    await eachEvent(thread, parts.join('\n\n'), signal, (ev) => {
       if (ev.type === 'thread.started') tid = ev.thread_id;
       else if (/^item\./.test(ev.type) && ev.item?.type === 'agent_message') {
         const id = ev.item.id || 'msg';
@@ -173,7 +228,7 @@ export async function codexStream({ prompt, threadId, system, turnSystem, extraS
         if (step) onStep?.(step);
       } else if (ev.type === 'turn.failed') throw new Error(ev.error?.message || 'Codex non è riuscito a rispondere');
       else if (ev.type === 'error') throw new Error(ev.message || 'Errore di Codex');
-    }
+    });
   } catch (e) { throw friendly(e); }
   return { text: text.trim(), sessionId: tid || thread.id || null };
 }
@@ -182,8 +237,15 @@ export async function codexStream({ prompt, threadId, system, turnSystem, extraS
 export async function codexOneShot(prompt, settings, system) {
   const { Codex } = await loadSdk();
   const thread = client(Codex).startThread(threadOptions({ ...settings, webTools: 'false' }));
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3 * 60_000);          // riassunti e icone: mai più di 3 minuti
+  let last = '';
   try {
-    const turn = await thread.run(`${system}\n\n${prompt}`);
-    return turn.finalResponse || '';
-  } catch (e) { throw friendly(e); }
+    await eachEvent(thread, `${system}\n\n${prompt}`, ctrl.signal, (ev) => {
+      if (ev.type === 'item.completed' && ev.item?.type === 'agent_message') last = ev.item.text || '';
+      else if (ev.type === 'turn.failed') throw new Error(ev.error?.message || 'Codex non è riuscito a rispondere');
+    });
+    return last;
+  } catch (e) { throw e?.aborted ? new Error('Codex non ha risposto in tempo') : friendly(e); }
+  finally { clearTimeout(timer); }
 }

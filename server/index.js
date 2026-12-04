@@ -16,6 +16,10 @@ import * as portable from './portable.js';
 import * as task from './task.js';
 import { homedir } from 'node:os';
 
+// Un errore imprevisto non deve spegnere il motore (la finestra resterebbe senza risposte): lo scrivo nel registro e vado avanti.
+process.on('uncaughtException', (e) => console.error('[errore non gestito]', e?.stack || e));
+process.on('unhandledRejection', (e) => console.error('[promessa non gestita]', e?.stack || e));
+
 const PORT = Number(process.env.PORT || 4317);
 const STARTED = Date.now();
 const SOCKET = process.env.CHATSTORM_SOCKET || '';   // passato dall'app
@@ -211,7 +215,7 @@ function workDirOf(id) {
   if (!chat) throw Object.assign(new Error('Chat non trovata'), { status: 404 });
   return chat.work_dir;
 }
-route('GET', '/api/chats/:id/files', ({ id }) => { const dir = workDirOf(id); return { dir, files: dir ? task.listFiles(dir) : [] }; });
+route('GET', '/api/chats/:id/files', async ({ id }) => { const dir = workDirOf(id); return { dir, files: dir ? await task.listFiles(dir) : [] }; });
 route('POST', '/api/chats/:id/open', ({ id, body }) => {
   const dir = workDirOf(id);
   const abs = dir && task.insideDir(dir, body.path || '');
@@ -270,18 +274,26 @@ async function handleMessage(req, res, chatId) {
   const extra = [chat.seed_context, chat.use_neighbor_context ? ai.neighborContext(chatId, body.boardId) : ''].filter(Boolean).join('\n\n');
   // Modalità Esegui: cartella di lavoro (creata al primo messaggio) e fotografia dei file, per sapere poi cosa è stato prodotto
   let dir = null, before = null;
-  const meta = () => {
-    // un comando ancora in corso quando il lavoro si ferma resta "interrotto", non "in corso" per sempre
-    const steps = [...job.steps.values()].filter(st => st.kind !== 'think').slice(-200)
-      .map(st => (st.status === 'in_progress' ? { ...st, status: 'stopped' } : st));
-    const files = dir && before ? task.changedFiles(dir, before) : [];
-    return steps.length || files.length ? { steps, files } : null;
+  const meta = async () => {
+    try {
+      // un comando ancora in corso quando il lavoro si ferma resta "interrotto", non "in corso" per sempre
+      const steps = [...job.steps.values()].filter(st => st.kind !== 'think').slice(-200)
+        .map(st => (st.status === 'in_progress' ? { ...st, status: 'stopped' } : st));
+      const files = dir && before ? await task.changedFiles(dir, before) : [];
+      return steps.length || files.length ? { steps, files } : null;
+    } catch (e) { console.error('[task] passi non salvati:', e.message); return null; }
   };
+  // allo Stop smetto di aspettare anche la cartella (macOS può tenerla in sospeso mentre chiede il permesso)
+  const abortable = (p) => new Promise((resolve, reject) => {
+    if (job.ctrl.signal.aborted) return reject(new Error('Interrotto'));
+    job.ctrl.signal.addEventListener('abort', () => reject(new Error('Interrotto')), { once: true });
+    p.then(resolve, reject);
+  });
   try {
     if (chat.mode === 'task') {
-      dir = task.ensureWorkDir(chat, text, s);
+      dir = await abortable(task.ensureWorkDir(chat, text, s));
       if (dir !== chat.work_dir) chatUpdated(db.updateChat(chatId, { work_dir: dir }));
-      before = task.snapshot(dir);
+      before = await abortable(task.snapshot(dir));
     }
     const out = await streamChat({
       prompt: text, sessionId: chat.sdk_session_id,
@@ -292,23 +304,27 @@ async function handleMessage(req, res, chatId) {
     });
     if (job.ctrl.signal.aborted) throw new Error('Interrotto');
     const reply = out.text || job.acc;
-    db.addMessage(chatId, 'assistant', reply || '(nessuna risposta)', 0, meta());
+    db.addMessage(chatId, 'assistant', reply || '(nessuna risposta)', 0, await meta());
     if (out.sessionId) db.updateChat(chatId, { sdk_session_id: out.sessionId, fork_from_session: null });
     emit('done', db.getChatPublic(chatId));
     chatUpdated(db.getChatPublic(chatId));
     afterReply(chatId);
   } catch (e) {
     const stopped = job.ctrl.signal.aborted;
-    const m = meta();
-    if (job.acc || (stopped && m)) db.addMessage(chatId, 'assistant', job.acc + (db.getSettings().uiLang === 'en' ? '\n\n_(stopped)_' : '\n\n_(interrotto)_'), 0, m);
-    else if (!stopped) db.addMessage(chatId, 'assistant', `_(Errore: ${String(e.message || e).slice(0, 300)})_`, 0, m);
+    try {
+      const m = await meta();
+      if (!db.getChat(chatId)) { /* chat eliminata mentre lavorava: niente da salvare */ }
+      else if (job.acc || (stopped && m)) db.addMessage(chatId, 'assistant', job.acc + (db.getSettings().uiLang === 'en' ? '\n\n_(stopped)_' : '\n\n_(interrotto)_'), 0, m);
+      else if (!stopped) db.addMessage(chatId, 'assistant', `_(Errore: ${String(e.message || e).slice(0, 400)})_`, 0, m);
+      if (!stopped) console.error(`[chat ${chatId.slice(0, 8)}]`, String(e.message || e).slice(0, 400));
+      chatUpdated(db.getChatPublic(chatId));
+    } catch (e2) { console.error('[chat] errore nel salvare la risposta:', e2.message); }
     emit('error', stopped ? 'Interrotto' : String(e.message || e));
-    chatUpdated(db.getChatPublic(chatId));
   } finally {
     running.delete(chatId);
     setBusy(chatId, false);
+    if (!clientGone) res.end();
   }
-  if (!clientGone) res.end();
 }
 
 // ---------- Server ----------

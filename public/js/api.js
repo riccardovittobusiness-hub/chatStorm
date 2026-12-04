@@ -83,13 +83,18 @@ export const api = {
     return done;
   },
 
-  /** Eventi in tempo reale dal motore (stream con fetch: funziona anche dentro l'app, senza porta). Si ricollega da solo. */
-  events(onEvent) {
+  /**
+   * Eventi in tempo reale dal motore (stream con fetch: funziona anche dentro l'app, senza porta). Si ricollega da solo.
+   * onState(true/false) dice se il motore è raggiungibile.
+   */
+  events(onEvent, onState = () => {}) {
     let stopped = false;
     (async () => {
       while (!stopped) {
         try {
           const res = await fetch('/api/events', { cache: 'no-store' });
+          if (!res.ok || !res.body) throw new Error(`motore ${res.status}`);
+          onState(true);
           const reader = res.body.getReader(), dec = new TextDecoder();
           let buf = '';
           for (;;) {
@@ -106,7 +111,7 @@ export const api = {
             }
           }
         } catch {}
-        if (!stopped) await new Promise(r => setTimeout(r, 1500));
+        if (!stopped) { onState(false); await new Promise(r => setTimeout(r, 1500)); }
       }
     })();
     return { close() { stopped = true; } };
