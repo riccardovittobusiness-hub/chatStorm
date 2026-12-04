@@ -71,7 +71,8 @@ e resta sul tuo computer, in `~/.codex`: vale anche se avevi già fatto l'access
 In alto nel pannello di ogni chat c'è l'interruttore **Brainstorm | Esegui**.
 - **Brainstorm** (predefinito): la chat ragiona con te, in sola lettura, come sempre.
 - **Esegui**: la chat lavora. ChatGPT scrive un piano, lo esegue un passo alla volta (comandi, ricerche, modifiche ai file),
-  controlla il risultato e alla fine scrive un resoconto con i file prodotti.
+  controlla il risultato e alla fine scrive un resoconto con i file prodotti. Prima dei comandi ti chiede il permesso
+  (vedi [Permessi](#esegui-chat-che-portano-a-termine-i-compiti) più sotto).
 
 Cosa vedi mentre lavora:
 - il **piano** con le caselle che si spuntano;
@@ -83,13 +84,31 @@ Sulla mappa le chat in modalità Esegui hanno il segno `›_` sull'icona; mentre
 con la data e le prime parole della richiesta (per esempio `2026-12-03 Report sui concorrenti`). Con **Cambia** ne scegli
 un'altra, per esempio la cartella di un progetto. In Impostazioni → Esegui puoi cambiare dove nascono le cartelle.
 
-**Cosa può fare e cosa no.** Codex lavora nella sandbox di macOS in modalità `workspace-write`:
-- può creare e modificare file **solo nella cartella di lavoro** della chat (più i file temporanei);
-- può leggere gli altri file del Mac, come Codex da terminale: non dargli una cartella con dati che non vuoi mandare a OpenAI;
-- i comandi non usano internet, salvo che tu lo attivi in Impostazioni → Esegui (serve per scaricare file o installare pacchetti);
-  la ricerca sul web dipende dall'opzione "Permetti di cercare sul web nelle chat";
-- non chiede conferme durante il lavoro: si ferma con **Stop**;
-- non si possono usare come cartella di lavoro la cartella utente intera, il disco, le cartelle di sistema o i dati dell'app.
+**Permessi: cosa può fare e quando ti chiede.** Codex lavora nella sandbox di macOS. Cosa gli è permesso lo decidi in
+⚙ Impostazioni → **Permessi** (valori predefiniti per tutte le chat) e, per una singola chat, con lo **scudo** accanto alla cartella:
+- **Comandi nel terminale**: *Chiedi prima dei comandi* (predefinito: ti chiede prima di ogni comando che può cambiare qualcosa;
+  quelli che leggono soltanto, come `ls`, partono da soli), *Chiedi solo quando serve di più* (i comandi partono da soli entro
+  i limiti e ChatGPT chiede quando gli servono internet, un'altra cartella o un comando fuori dai limiti) o *Non chiedere mai*
+  (lavora da solo entro i limiti; quello che li supera non viene fatto);
+- **File e cartelle**: *solo la cartella di lavoro* (più le **cartelle in più** che aggiungi), *solo lettura* o *tutto il Mac*
+  (nessun limite su file e internet: sceglilo solo per compiti di cui ti fidi);
+- **Internet** per i comandi (per scaricare librerie o dati), **ricerca sul web** e **browser**: con il browser ChatGPT apre
+  pagine, clicca e compila moduli in una finestra a parte (Playwright MCP; serve Node.js, cioè `npx`, e internet al primo uso).
+  Con *Chiedi prima dei comandi* ti chiede conferma prima di aprire pagine, cliccare o scrivere;
+- **Comandi sempre consentiti**: l'elenco dei comandi che partono senza chiedere in tutte le chat (si aggiungono con **Sempre**).
+
+Quando ChatGPT chiede un permesso, nella risposta in corso compare una scheda con il comando (o i file, l'accesso, l'azione del
+browser, la domanda) e il motivo: **Consenti**, **Sempre «npm install»** (regola per tutte le chat), **In questa chat**
+(finché chatStorm resta aperto; per gli accessi in più li aggiunge ai permessi della chat) o **Rifiuta**. Le decisioni restano
+nei passi della risposta. Se la chat non è aperta l'icona sulla mappa mostra **!**, la lista dice "Aspetta il tuo permesso"
+e compare un avviso con **Apri** (con la finestra in secondo piano anche una notifica del Mac). **Stop** chiude le richieste in attesa.
+
+Le richieste passano da `codex app-server` (incluso con Codex). Se non parte, la chat lavora senza chiedere entro gli stessi
+limiti e lo dice nei passi; con *tutto il Mac* invece si ferma. Il dialogo con Codex si legge in `data/codex-app.log`.
+
+In ogni caso Codex può leggere gli altri file del Mac, come Codex da terminale: non dargli una cartella con dati che non vuoi
+mandare a OpenAI. Non si possono usare come cartella di lavoro (o cartella in più) la cartella utente intera, il disco,
+le cartelle di sistema o i dati dell'app.
 Per gli script ha sempre il comando `node`: nell'app è il Node incluso in chatStorm, quindi non serve installarlo.
 
 **Anteprime, come gli artifact.** Clic su un file prodotto (o sul pulsante **File** accanto alla cartella) e al centro
@@ -182,6 +201,8 @@ Premi `?` nell'app per l'elenco delle scorciatoie.
 server/index.js    motore locale: API e streaming su un socket privato dell'app (senza porte)
 server/model.js    ponte verso il modello (+ modalità simulata)
 server/codex.js    Codex SDK di OpenAI (ChatGPT): sandbox, opzioni e passi del lavoro
+server/appserver.js "codex app-server": task con le richieste di permesso (comandi, file, accessi, browser, domande)
+server/perms.js    permessi delle chat Esegui e comandi "sempre consentiti"
 server/task.js     modalità Esegui: cartelle di lavoro, file prodotti, apertura nel Finder
 server/ai.js       riassunto → prompt icona, collegamenti, temi, sintesi, contesto dai collegati
 server/images.js   Pollinations / Cloudflare
@@ -198,8 +219,8 @@ public/            interfaccia (JavaScript puro, nessuna build)
 - Le chat esistenti su chatgpt.com non sono importabili: questa app ha un suo archivio.
 - I caratteri (Bricolage Grotesque, Fraunces) arrivano da Google Fonts; offline si usano quelli di sistema.
 - Solo per Mac. L'app non è ancora firmata con Apple: al primo avvio serve "Apri comunque" (vedi sopra).
-- Le chat Brainstorm non toccano il computer. Le chat Esegui sì, ma solo nella loro cartella di lavoro (vedi Esegui).
-- In modalità Esegui Codex non chiede conferme passo per passo: il Codex SDK lavora senza approvazioni interattive.
+- Le chat Brainstorm non toccano il computer. Le chat Esegui sì, entro i permessi che scegli (vedi Esegui).
+- "In questa chat" vale finché chatStorm resta aperto; "Sempre" invece resta nelle Impostazioni.
 
 ## Licenza
 chatStorm è distribuita con la **[PolyForm Noncommercial 1.0.0](LICENSE.md)**.
