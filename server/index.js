@@ -2,7 +2,7 @@
 // su un socket locale (un file, non una porta di rete): nessun browser può raggiungerlo. Solo la modalità simulata
 // (npm run mock, per lo sviluppo) usa una porta e si apre nel browser.
 import { createServer } from 'node:http';
-import { unlinkSync, chmodSync, mkdirSync, readFileSync } from 'node:fs';
+import { unlinkSync, chmodSync, mkdirSync, readFileSync, createReadStream } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { join, extname, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +30,34 @@ if (!SOCKET && !MOCK) {
 const PUBLIC = fileURLToPath(new URL('../public/', import.meta.url));
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.json': 'application/json' };
+
+// File delle cartelle di lavoro mostrati nel pannello anteprime
+const TEXT = 'text/plain; charset=utf-8';
+const RAW_MIME = { ...MIME, '.htm': MIME['.html'], '.gif': 'image/gif', '.ico': 'image/x-icon', '.bmp': 'image/bmp', '.avif': 'image/avif',
+  '.pdf': 'application/pdf', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime',
+  '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.mjs': MIME['.js'], '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf' };
+for (const e of ['.md', '.markdown', '.txt', '.csv', '.tsv', '.log', '.py', '.ts', '.tsx', '.jsx', '.sh', '.zsh', '.rb', '.go', '.rs', '.java', '.kt', '.swift',
+  '.c', '.h', '.cpp', '.hpp', '.cs', '.php', '.sql', '.yaml', '.yml', '.toml', '.ini', '.xml', '.r', '.lua', '.pl', '.tex', '.env', '.gitignore']) RAW_MIME[e] ||= TEXT;
+// Le pagine dei task girano isolate: niente accesso all'app né ai suoi dati, anche se un file venisse aperto da solo.
+const SANDBOX = 'sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads';
+async function serveWorkFile(res, chatId, kind, rel) {
+  const chat = db.getChat(chatId);
+  const abs = chat?.work_dir && task.insideDir(chat.work_dir, rel);
+  if (!abs) return send(res, 404, { error: 'File non trovato nella cartella del task' });
+  const st = await stat(abs);
+  if (!st.isFile()) return send(res, 404, { error: 'Non è un file' });
+  const ext = extname(abs).toLowerCase();
+  const head = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+  if (kind === 'preview') {
+    const p = await task.makePreview(abs, ext);
+    res.writeHead(200, { ...head, 'Content-Type': p.type, 'Content-Security-Policy': 'sandbox' });
+    return res.end(p.data);
+  }
+  const type = RAW_MIME[ext] || 'application/octet-stream';
+  if (!/^(image\/(?!svg)|video\/|audio\/|font\/|application\/pdf)/.test(type)) head['Content-Security-Policy'] = SANDBOX;   // SVG compreso: può contenere script
+  res.writeHead(200, { ...head, 'Content-Type': type, 'Content-Length': st.size });
+  createReadStream(abs).on('error', () => res.destroy()).pipe(res);
+}
 
 db.ensureDefaultBoard();
 db.adoptOrphans();
@@ -330,7 +358,7 @@ async function handleMessage(req, res, chatId) {
 // ---------- Server ----------
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
-  const path = decodeURIComponent(url.pathname);
+  let path; try { path = decodeURIComponent(url.pathname); } catch { return send(res, 400, { error: 'Indirizzo non valido' }); }
   // Modalità simulata su porta: solo pagine servite da questo server possono usare l'API (niente siti esterni né DNS rebinding).
   // Sul socket dell'app non serve: lo raggiungono solo i programmi del tuo utente.
   if (!SOCKET) {
@@ -352,6 +380,8 @@ const server = createServer(async (req, res) => {
     }
     const m = path.match(/^\/api\/chats\/([^/]+)\/message$/);
     if (m && req.method === 'POST') return await handleMessage(req, res, m[1]);
+    const wf = path.match(/^\/api\/chats\/([^/]+)\/(raw|preview)\/(.+)$/);
+    if (wf && req.method === 'GET') return await serveWorkFile(res, wf[1], wf[2], wf[3]);
     if (path.startsWith('/icons/')) return await serveStatic(res, db.ICON_DIR, path.slice('/icons/'.length));
     if (!path.startsWith('/api/')) return await serveStatic(res, PUBLIC, path === '/' ? 'index.html' : path.slice(1));
 

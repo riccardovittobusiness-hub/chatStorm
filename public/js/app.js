@@ -2,6 +2,7 @@
 import { api } from './api.js';
 import { Board, iconHTML } from './board.js';
 import { ChatPanel } from './chatpanel.js';
+import { Viewer } from './viewer.js';
 import { Overview } from './overview.js';
 import { badgeOf, initials } from './badge.js';
 import { t, tn, setLang, translateDOM } from './i18n.js';
@@ -103,6 +104,14 @@ const panel = new ChatPanel({
   onFork: (id) => forkChat(id),
   onDelete: (id) => deleteChats([id]),
   onLayout: () => board.applyView(),
+  onPreview: (chatId, path) => viewer.openFile(chatId, path),
+  onPreviewContent: (src) => viewer.openContent(src),
+});
+
+// Pannello anteprime accanto alla chat (se la chat è a schermo intero, torna affiancata)
+const viewer = new Viewer({
+  toast,
+  onOpen: () => { if (document.body.classList.contains('chat-full')) panel.toggleFull(false); },
 });
 
 const overview = new Overview({
@@ -606,6 +615,7 @@ function wire() {
     if (overview.isOpen && !document.querySelector('dialog[open]')) { if (overview.onKey(e)) e.preventDefault(); return; }
     const t = e.target;
     const typing = t.closest?.('input, textarea, [contenteditable="true"]') || document.querySelector('dialog[open]');
+    if (e.key === 'Escape' && viewer.isOpen && !document.querySelector('dialog[open]') && !document.querySelector('.dropdown.open')) { viewer.close(); return; }
     if (e.key === 'Escape' && document.body.classList.contains('chat-full') && !document.querySelector('dialog[open]')) { panel.toggleFull(false); return; }
     if (e.key === 'Escape' && !typing) {
       if (board.sel.size || board.selEdge) board.setSelection([]);
@@ -762,9 +772,10 @@ async function init() {
   let motorUp = true;
   api.events((ev) => {
     if (ev.type === 'chat-delta') panel.onDelta(ev.data);
-    if (ev.type === 'chat-step') panel.onStep(ev.data);
+    if (ev.type === 'chat-step') { panel.onStep(ev.data); viewer.onActivity(ev.data.chatId); }
     if (ev.type === 'chat-busy') {
       ev.data.busy ? busyChats.add(ev.data.chatId) : busyChats.delete(ev.data.chatId);
+      if (!ev.data.busy) viewer.onActivity(ev.data.chatId);
       board.render(); renderChatList();
       panel.onBusy(ev.data);
     }

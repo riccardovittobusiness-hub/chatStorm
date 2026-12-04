@@ -165,6 +165,31 @@
       </section>
 
       <div id="toast" hidden></div>
+      <!-- Anteprime: file dei task e codice delle risposte, accanto alla chat -->
+      <section id="viewer" hidden aria-label="Anteprima">
+        <header class="vw-head">
+          <div class="vw-title">
+            <span class="vw-ext" id="vw-ext"></span>
+            <div class="dropdown" id="vw-dd">
+              <button type="button" class="ghost" id="vw-name" title=""><span id="vw-name-text"></span><i class="caret"></i></button>
+              <div class="menu" id="vw-files"></div>
+            </div>
+          </div>
+          <div class="seg" id="vw-tabs">
+            <button type="button" data-tab="preview">Anteprima</button>
+            <button type="button" data-tab="code">Codice</button>
+          </div>
+          <div class="vw-actions">
+            <button type="button" class="ghost" id="vw-refresh" title="Aggiorna l'anteprima">Aggiorna</button>
+            <button type="button" class="ghost" id="vw-copy" title="Copia il contenuto">Copia</button>
+            <button type="button" class="ghost" id="vw-open" title="Apri con l'app del Mac">Apri</button>
+            <button type="button" class="ghost" id="vw-reveal" title="Mostra nel Finder">Finder</button>
+            <button type="button" class="ghost icon" id="vw-wide" title="Allarga o restringi">⤢</button>
+            <button type="button" class="ghost icon" id="vw-close" title="Chiudi l'anteprima (Esc)">✕</button>
+          </div>
+        </header>
+        <div class="vw-body" id="vw-body"></div>
+      </section>
     </main>
 
     <!-- Pannello chat -->
@@ -182,6 +207,7 @@
         </div>
         <div class="cp-folder" id="cp-folder" hidden>
           <button type="button" class="ghost" id="cp-folder-open" title="Apri la cartella nel Finder"><span class="fi" aria-hidden="true"></span><span id="cp-folder-name"></span></button>
+          <button type="button" class="ghost" id="cp-files" title="Guarda in anteprima i file della cartella">File</button>
           <button type="button" class="ghost" id="cp-folder-change" title="Scegli in quale cartella lavora questa chat">Cambia</button>
         </div>
       </div>

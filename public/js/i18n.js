@@ -214,5 +214,16 @@ const EN = {
   'Descrivi il risultato che ti serve. ChatGPT fa un piano, esegue comandi e ricerche e consegna i file nella cartella della chat. Può modificare solo quella cartella.':
     'Describe the result you need. ChatGPT makes a plan, runs commands and searches, and delivers the files in the chat\'s folder. It can only change that folder.',
   'Il motore di chatStorm non risponde. Chiudi chatStorm (Cmd+Q) e riaprilo: le chat salvate restano.': 'The chatStorm engine is not responding. Quit chatStorm (Cmd+Q) and open it again: saved chats are kept.',
+  // ---- anteprime ----
+  'Anteprima': 'Preview', 'Codice': 'Code', 'Aggiorna': 'Refresh', 'Copia': 'Copy', 'Copiato': 'Copied', 'File': 'Files',
+  'Aggiorna l\'anteprima': 'Refresh the preview', 'Copia il contenuto': 'Copy the content', 'Apri con l\'app del Mac': 'Open with the Mac app',
+  'Allarga o restringi': 'Widen or narrow', 'Chiudi l\'anteprima (Esc)': 'Close the preview (Esc)',
+  'Guarda in anteprima i file della cartella': 'Preview the files in the folder', 'La cartella è ancora vuota.': 'The folder is still empty.',
+  'La cartella è vuota.': 'The folder is empty.', 'Anteprima non disponibile': 'Preview not available', 'File non trovato': 'File not found',
+  'Il file è troppo grande per l\'anteprima ({size}).': 'The file is too large to preview ({size}).',
+  'Mostro le prime 20.000 righe.': 'Showing the first 20,000 lines.', 'La tabella è vuota.': 'The table is empty.',
+  '{n} righe': '{n} rows', 'mostro le prime 2.000': 'showing the first 2,000',
+  'Anteprima della prima pagina. Per vedere tutto il file premi Apri.': 'Preview of the first page. Press Open to see the whole file.',
+  'Questo tipo di file non ha un\'anteprima.': 'This kind of file has no preview.', '{lang} da "{chat}"': '{lang} from "{chat}"', 'chat': 'chat',
   'ChatGPT sta lavorando…': 'ChatGPT is working…', 'Esegui: questa chat lavora in una cartella': 'Execute: this chat works in a folder',
 };

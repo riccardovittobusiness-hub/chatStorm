@@ -5,6 +5,7 @@ import { md } from './md.js';
 import { iconHTML } from './board.js';
 import { badgeOf, BADGE_COLORS, SHAPES, KINDS, initials } from './badge.js';
 import { t, tn, LANG } from './i18n.js';
+import { PREVIEW_LANGS } from './viewer.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s = '') => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -64,7 +65,8 @@ function filesHTML(files) {
     const where = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) + ' · ' : '';
     return `<div class="file" data-file="${esc(f.path)}" title="${esc(f.path)}"><span class="ext">${esc(ext || '•')}</span>`
       + `<span class="nm"><b>${esc(name)}</b><small>${esc(where)}${t(f.kind === 'update' ? 'modificato' : 'nuovo')} · ${fmtSize(f.size)}</small></span>`
-      + `<button type="button" data-open>${t('Apri')}</button><button type="button" class="ghost" data-reveal title="${t('Mostra nel Finder')}">Finder</button></div>`;
+      + `<button type="button" data-preview>${t('Anteprima')}</button><button type="button" class="ghost" data-open title="${t('Apri con l\'app del Mac')}">${t('Apri')}</button>`
+      + `<button type="button" class="ghost" data-reveal title="${t('Mostra nel Finder')}">Finder</button></div>`;
   }).join('') + '</div>';
 }
 
@@ -90,14 +92,19 @@ export class ChatPanel {
     $('cp-mode').onclick = (e) => { const m = e.target.closest('[data-mode]')?.dataset.mode; if (m) this.setMode(m); };
     $('cp-folder-open').onclick = () => this.openFolder();
     $('cp-folder-change').onclick = () => this.changeFolder();
-    // file citati nei passi o prodotti dal task: clic per aprirli, "Finder" per mostrarli nella cartella
+    // file citati nei passi o prodotti dal task: clic per l'anteprima; "Apri" con l'app del Mac; "Finder" per mostrarli nella cartella
     this.list.addEventListener('click', (e) => {
+      const tool = e.target.closest('.pre-tools button');
+      if (tool) return this.codeTool(tool);
       const f = e.target.closest('[data-file]');
       if (!f || !this.chatId) return;
       e.preventDefault();
+      const outside = e.target.closest('[data-open], [data-reveal]');
+      if (!outside) return this.o.onPreview?.(this.chatId, f.dataset.file);
       api.openFile(this.chatId, f.dataset.file, !!e.target.closest('[data-reveal]'))
         .catch(err => this.o.toast(t('Non riesco ad aprire il file: {msg}', { msg: err.message }), { error: true, ms: 6000 }));
     });
+    $('cp-files').onclick = () => this.showFiles();
     $('cp-info-toggle').onclick = () => { const hide = !$('cp-info').hidden; $('cp-info').hidden = hide; if (!hide) this.renderIconEditor(); };
     $('cp-fork').onclick = () => this.o.onFork(this.chatId);
     $('cp-delete').onclick = () => this.o.onDelete(this.chatId);
@@ -112,6 +119,43 @@ export class ChatPanel {
       try { const c = await api.summarize(this.chatId); this.o.chats.set(c.id, c); this.o.onChatUpdated(c); done(); }
       catch (e) { done(); this.o.toast(e.message, { error: true }); }
     };
+  }
+
+  // ---------- Blocchi di codice nelle risposte: Copia e Anteprima (come gli artifact) ----------
+  decorateCode(root) {
+    root.querySelectorAll('pre').forEach(pre => {
+      if (pre.parentElement?.classList.contains('pre-wrap')) return;
+      const code = pre.textContent;
+      let lang = PREVIEW_LANGS[pre.dataset.lang] || null;
+      if (!lang && /^\s*(<!doctype html|<html[\s>])/i.test(code)) lang = 'html';
+      if (!lang && /^\s*<svg[\s>]/i.test(code)) lang = 'svg';
+      const wrap = document.createElement('div');
+      wrap.className = 'pre-wrap';
+      pre.replaceWith(wrap); wrap.append(pre);
+      wrap.insertAdjacentHTML('beforeend', `<div class="pre-tools"><button type="button" data-act="copy">${t('Copia')}</button>`
+        + (lang ? `<button type="button" class="prev" data-act="preview" data-lang="${lang}">${t('Anteprima')}</button>` : '') + '</div>');
+    });
+  }
+  async codeTool(btn) {
+    const code = btn.closest('.pre-wrap')?.querySelector('pre')?.textContent || '';
+    if (btn.dataset.act === 'copy') {
+      try { await navigator.clipboard.writeText(code); } catch {
+        const ta = document.createElement('textarea'); ta.value = code; document.body.append(ta); ta.select(); document.execCommand('copy'); ta.remove();
+      }
+      return this.o.toast(t('Copiato'));
+    }
+    const lang = btn.dataset.lang;
+    const c = this.o.chats.get(this.chatId);
+    this.o.onPreviewContent?.({ title: t('{lang} da "{chat}"', { lang: lang.toUpperCase(), chat: c?.title || t('chat') }), lang, content: code });
+  }
+  /** Pulsante "File": apre in anteprima il file più recente della cartella di lavoro. */
+  async showFiles() {
+    const id = this.chatId; if (!id) return;
+    try {
+      const { files } = await api.files(id);
+      if (!files.length) return this.o.toast(t('La cartella è ancora vuota.'));
+      this.o.onPreview?.(id, files[0].path);
+    } catch (e) { this.o.toast(e.message, { error: true }); }
   }
 
   // ---------- Modalità Esegui ----------
@@ -152,6 +196,7 @@ export class ChatPanel {
       $('cp-folder-name').textContent = dir ? dir.split('/').filter(Boolean).pop() : t('Nuova cartella in {dir}', { dir: this.pretty(this.taskRoot || '') });
       $('cp-folder-open').title = dir ? `${this.pretty(dir)}\n${t('Apri la cartella nel Finder')}` : t('La cartella nasce con il primo messaggio');
       $('cp-folder-open').classList.toggle('pending', !dir);
+      $('cp-files').hidden = !dir;
     }
     this.input.placeholder = task ? t('Descrivi il compito. ChatGPT fa un piano, esegue i passi e crea i file nella cartella.')
       : t('Scrivi a ChatGPT. Invio per inviare, Shift+Invio per andare a capo.');
@@ -319,6 +364,7 @@ export class ChatPanel {
       const steps = meta.steps?.length ? `<div class="steps">${stepsHTML(meta.steps)}</div>` : '';
       div.innerHTML = `${steps}<div class="txt">${md(content)}</div>${filesHTML(meta.files)}`;
     } else div.innerHTML = md(content);
+    if (role !== 'user') this.decorateCode(div);
     this.list.appendChild(div);
     return div;
   }

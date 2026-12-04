@@ -2,9 +2,10 @@
 // sul web dentro una sandbox che gli lascia modificare solo quella cartella (e i file temporanei).
 // Qui ci sono le cartelle di lavoro, l'elenco dei file prodotti e l'apertura nel Finder.
 import { mkdirSync, existsSync, statSync, writeFileSync, chmodSync, realpathSync } from 'node:fs';
-import { mkdir, readdir, stat, access } from 'node:fs/promises';
-import { join, resolve, relative, isAbsolute, sep } from 'node:path';
-import { homedir } from 'node:os';
+import { mkdir, readdir, stat, access, readFile as readFileP, writeFile as writeFileP, rm } from 'node:fs/promises';
+import { join, resolve, relative, isAbsolute, sep, basename } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { DATA_DIR } from './db.js';
 
@@ -142,4 +143,44 @@ export function nodeShimDir() {
     shimDir = dir;
   } catch { shimDir = ''; }
   return shimDir;
+}
+
+// ---------- Anteprime dei file che il browser non sa mostrare (solo su Mac) ----------
+// Word, RTF e OpenDocument diventano HTML con textutil; PDF, Excel, PowerPoint, Keynote, Numbers e Pages
+// diventano un'immagine della prima pagina con Quick Look (qlmanage). Le anteprime restano in data/previews.
+export const DOC_EXT = new Set(['.docx', '.doc', '.rtf', '.rtfd', '.odt', '.wordml', '.webarchive']);
+const PREVIEW_DIR = join(DATA_DIR, 'previews');
+function run(cmd, args, ms = 20000) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = [], err = [];
+    const timer = setTimeout(() => { try { p.kill('SIGKILL'); } catch {} }, ms);
+    p.stdout.on('data', d => out.push(d)); p.stderr.on('data', d => err.push(d));
+    p.on('error', (e) => { clearTimeout(timer); reject(e); });
+    p.on('close', (code) => { clearTimeout(timer); code === 0 ? resolve(Buffer.concat(out)) : reject(new Error(Buffer.concat(err).toString().trim() || `${cmd}: codice ${code}`)); });
+  });
+}
+/** Anteprima di un file: { type: 'text/html' | 'image/png', data }. Lancia un errore con status 415 se non è possibile. */
+export async function makePreview(abs, ext) {
+  if (process.platform !== 'darwin') throw Object.assign(new Error('Anteprima disponibile solo sul Mac'), { status: 415 });
+  const st = await stat(abs);
+  const key = createHash('sha1').update(`${abs}|${st.size}|${st.mtimeMs}`).digest('hex').slice(0, 20);
+  const doc = DOC_EXT.has(ext);
+  const cached = join(PREVIEW_DIR, key + (doc ? '.html' : '.png'));
+  const type = doc ? 'text/html; charset=utf-8' : 'image/png';
+  try { return { type, data: await readFileP(cached) }; } catch {}
+  await mkdir(PREVIEW_DIR, { recursive: true });
+  let data;
+  if (doc) data = await run('/usr/bin/textutil', ['-convert', 'html', '-stdout', abs]);
+  else {
+    const out = join(tmpdir(), `chatstorm-ql-${key}`);
+    await mkdir(out, { recursive: true });
+    try {
+      await run('/usr/bin/qlmanage', ['-t', '-s', '1600', '-o', out, abs]);
+      data = await readFileP(join(out, basename(abs) + '.png'));
+    } catch { throw Object.assign(new Error('Quick Look non ha prodotto un\'anteprima per questo file'), { status: 415 }); }
+    finally { rm(out, { recursive: true, force: true }).catch(() => {}); }
+  }
+  await writeFileP(cached, data).catch(() => {});
+  return { type, data };
 }

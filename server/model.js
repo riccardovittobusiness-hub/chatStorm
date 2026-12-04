@@ -59,7 +59,9 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 async function mockStream(prompt, extraSystem, onDelta, signal) {
   const ctx = extraSystem ? `\n\n_(Contesto ricevuto dalla mappa: ${extraSystem.split('\n').length} righe)_` : '';
-  const reply = `**[Risposta simulata]** Hai scritto: "${prompt.slice(0, 120)}".\n\nAlcune direzioni da esplorare:\n- Definire il problema in una frase\n- Elencare tre alternative\n- Individuare il rischio principale${ctx}`;
+  const html = /html|pagina|codice/i.test(prompt)
+    ? '\n\nUna bozza di pagina:\n\n```html\n<!doctype html>\n<html><body style="font-family:system-ui;padding:32px">\n  <h1 style="color:#3965FA">Bozza dalla chat</h1>\n  <p>Generata nella risposta, non salvata in un file.</p>\n</body></html>\n```\n\nE un grafico:\n\n```svg\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60"><rect width="100" height="60" fill="#E9EBFF"/><circle cx="50" cy="30" r="20" fill="#3965FA"/></svg>\n```' : '';
+  const reply = `**[Risposta simulata]** Hai scritto: "${prompt.slice(0, 120)}".\n\nAlcune direzioni da esplorare:\n- Definire il problema in una frase\n- Elencare tre alternative\n- Individuare il rischio principale${ctx}${html}`;
   let text = '';
   for (const word of reply.split(/(\s+)/)) {
     if (signal?.aborted) break;
@@ -85,13 +87,16 @@ async function mockTask(prompt, dir, onDelta, onStep, signal) {
   onStep?.({ id: 'cmd-1', kind: 'cmd', command: 'ls -la', status: 'completed', exit: 0, output: 'total 0\ndrwxr-xr-x  2 utente  staff  64 .\n' });
   const name = 'risultato.md';
   writeFileSync(join(dir, name), `# Risultato simulato\n\nRichiesta: ${prompt}\n\n- Punto uno\n- Punto due\n`);
-  writeFileSync(join(dir, 'dati.csv'), 'voce,valore\nA,1\nB,2\n');
+  writeFileSync(join(dir, 'dati.csv'), 'voce,valore,nota\nA,1,"prima, con virgola"\nB,2,seconda\nC,5,terza\n');
+  writeFileSync(join(dir, 'stile.css'), 'body{font-family:system-ui;margin:0;padding:40px;background:#F6F7FF;color:#1B1B39}h1{color:#3965FA}button{padding:10px 18px;border-radius:10px;border:0;background:#1B1B39;color:#fff}');
+  writeFileSync(join(dir, 'pagina.html'), `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="stile.css"><title>Pagina</title></head><body><h1>Pagina simulata</h1><p>${prompt.replace(/[<>&]/g, '')}</p><img src="grafico.svg" width="240"><p><button onclick="this.textContent='Cliccato ' + (window.n = (window.n || 0) + 1)">Prova lo script</button></p><p id="esito"></p><script>let esito; try { esito = parent.document.title ? 'ERRORE: la pagina vede l\\'app' : 'ok'; } catch (e) { esito = 'Isolata dall\\'app: ok'; } document.getElementById('esito').textContent = esito;</script></body></html>`);
+  writeFileSync(join(dir, 'grafico.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 140"><rect width="240" height="140" rx="14" fill="#E9EBFF"/><rect x="30" y="60" width="40" height="60" rx="6" fill="#3965FA"/><rect x="100" y="30" width="40" height="90" rx="6" fill="#1B1B39"/><rect x="170" y="80" width="40" height="40" rx="6" fill="#F6C343"/></svg>');
   onStep?.({ id: 'edit-1', kind: 'edit', status: 'completed', changes: [{ path: name, kind: 'add' }] });
   onStep?.({ id: 'cmd-2', kind: 'cmd', command: 'node -e "require(\'fs\').writeFileSync(\'dati.csv\', …)"', status: 'completed', exit: 0, output: '' });
   planStep(3); await wait(250); stop();
   onStep?.({ id: 'cmd-3', kind: 'cmd', command: `wc -l ${name}`, status: 'failed', exit: 1, output: 'wc: esempio di comando fallito\n' });
   planStep(4);
-  const reply = `**[Task simulato]** Ho preparato i file nella cartella di lavoro.\n\n- \`${name}\`: il documento con i punti principali\n- \`dati.csv\`: una tabella di esempio\n\nDa verificare: i contenuti sono finti, servono solo a provare l'interfaccia.`;
+  const reply = `**[Task simulato]** Ho preparato i file nella cartella di lavoro.\n\n- \`${name}\`: il documento con i punti principali\n- \`dati.csv\`: una tabella di esempio\n- \`pagina.html\`: una pagina con stile e grafico\n\nDa verificare: i contenuti sono finti, servono solo a provare l'interfaccia.`;
   let text = '';
   for (const word of reply.split(/(\s+)/)) { stop(); text += word; onDelta?.(word); await wait(12); }
   return { text, sessionId: 'mock-' + Math.random().toString(36).slice(2) };
