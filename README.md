@@ -122,6 +122,18 @@ si apre il pannello anteprime, accanto alla chat:
 Anche nelle chat Brainstorm i blocchi di codice HTML, SVG, Markdown, CSV e JSON hanno **Anteprima** e **Copia**.
 Le pagine girano in un riquadro isolato: possono usare i loro script, ma non vedono l'app né i suoi dati.
 
+**Sotto-chat.** Se in un messaggio chiedi più cose indipendenti (per esempio "scrivi il piano marketing, prepara il preventivo
+e progetta il logo"), ChatGPT può proporre di dividerle in **sotto-chat**: si apre una finestra con le parti, che puoi togliere
+o modificare (titolo e richiesta), e tre scelte:
+- **Dividi**: nascono le sotto-chat, collegate alla chat sulla mappa con una freccia "sotto-chat". Ognuna ha un contesto suo
+  (riceve solo la sua richiesta e la richiesta originale), la stessa modalità e gli stessi permessi, e parte subito: lavorano
+  in parallelo. Nelle chat Esegui ognuna lavora in una sottocartella della cartella della chat (`1 Piano marketing`, ...).
+  Quando hanno finito, scrivi nella chat principale per riunire i risultati: con "Contesto dai collegati" legge i loro riassunti;
+- **No, fai tutto qui**: la chat continua da sola, senza proporre di nuovo;
+- **Più tardi**: la proposta resta nella risposta (**Rivedi la proposta**); un tuo nuovo messaggio la supera.
+Le sotto-chat non si dividono a loro volta. Se la chat non è aperta, l'icona mostra **!** e compare un avviso con **Rivedi**.
+Le proposte si spengono in ⚙ Impostazioni → Generale.
+
 **Un modo di usarla.** Ragiona in una o più chat Brainstorm, collegale con una freccia a una chat Esegui e lascia attivo
 "Contesto dai collegati": la chat Esegui riceve i riassunti delle idee e le trasforma in un documento, una tabella o un prototipo.
 
@@ -203,6 +215,7 @@ server/model.js    ponte verso il modello (+ modalità simulata)
 server/codex.js    Codex SDK di OpenAI (ChatGPT): sandbox, opzioni e passi del lavoro
 server/appserver.js "codex app-server": task con le richieste di permesso (comandi, file, accessi, browser, domande)
 server/perms.js    permessi delle chat Esegui e comandi "sempre consentiti"
+server/split.js    sotto-chat: regole per il modello, lettura della proposta, contesto delle sotto-chat
 server/task.js     modalità Esegui: cartelle di lavoro, file prodotti, apertura nel Finder
 server/ai.js       riassunto → prompt icona, collegamenti, temi, sintesi, contesto dai collegati
 server/images.js   Pollinations / Cloudflare
