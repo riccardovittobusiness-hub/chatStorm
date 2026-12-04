@@ -32,6 +32,8 @@ export const api = {
   stopChat: (id) => req('POST', `/api/chats/${id}/stop`),
   busy: () => req('GET', '/api/busy'),
   waiting: () => req('GET', '/api/waiting'),
+  /** Proposta di sotto-chat: { action: 'accept', parts, boardId } oppure { action: 'decline', boardId }. */
+  split: (id, messageId, body) => req('POST', `/api/chats/${id}/split/${messageId}`, body),
   /** Risposta a una richiesta di permesso: { decision: accept|always|session|decline } oppure { answers }. */
   approve: (id, aid, body) => req('POST', `/api/chats/${id}/approvals/${aid}`, body),
   summarize: (id) => req('POST', `/api/chats/${id}/summarize`),

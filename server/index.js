@@ -15,6 +15,7 @@ import { generateImage } from './images.js';
 import * as portable from './portable.js';
 import * as task from './task.js';
 import * as perms from './perms.js';
+import * as split from './split.js';
 import { homedir } from 'node:os';
 
 // Un errore imprevisto non deve spegnere il motore (la finestra resterebbe senza risposte): lo scrivo nel registro e vado avanti.
@@ -281,7 +282,9 @@ route('POST', '/api/chats/:id/open', ({ id, body }) => {
 });
 route('POST', '/api/chats/:id/stop', ({ id }) => { running.get(id)?.ctrl.abort(); return { ok: true }; });
 route('GET', '/api/busy', () => [...running.keys()]);
-route('GET', '/api/waiting', () => [...running.entries()].filter(([, j]) => j.approvals.size).map(([id]) => id));
+route('GET', '/api/waiting', () => [...new Set([...[...running.entries()].filter(([, j]) => j.approvals.size).map(([id]) => id), ...db.chatsWithProposal()])]);
+// Proposta di divisione in sotto-chat: accept (con le parti, eventualmente modificate) o decline
+route('POST', '/api/chats/:id/split/:mid', ({ id, mid, body }) => (body.action === 'accept' ? acceptSplit(id, mid, body) : declineSplit(id, mid, body)));
 route('DELETE', '/api/chats/:id', ({ id }) => { running.get(id)?.ctrl.abort(); db.deleteChat(id); broadcast('chat-deleted', { id }); return { ok: true }; });
 route('POST', '/api/chats/:id/summarize', async ({ id }) => {
   const chat = await ai.summarizeChat(id, db.getSettings());
@@ -310,26 +313,45 @@ route('POST', '/api/ai/synthesis', async ({ body }) => ({ markdown: await ai.syn
 const running = new Map();   // chatId -> { ctrl, acc, steps }
 const setBusy = (chatId, busy) => broadcast('chat-busy', { chatId, busy });
 
+/** Controlla che si possa rispondere ora in questa chat; restituisce l'errore (con lo stato HTTP) oppure null. */
+function cannotRun(chatId, text) {
+  if (!db.getChat(chatId)) return Object.assign(new Error('Chat non trovata'), { status: 404 });
+  if (!text) return Object.assign(new Error('Messaggio vuoto'), { status: 400 });
+  if (running.has(chatId)) return Object.assign(new Error('Il modello sta già rispondendo in questa chat'), { status: 409 });
+  return null;
+}
 async function handleMessage(req, res, chatId) {
   const body = await readBody(req);
-  const chat = db.getChat(chatId);
-  if (!chat) return send(res, 404, { error: 'Chat non trovata' });
   const text = String(body.text || '').trim();
-  if (!text) return send(res, 400, { error: 'Messaggio vuoto' });
-  if (running.has(chatId)) return send(res, 409, { error: 'Il modello sta già rispondendo in questa chat' });
-
+  const err = cannotRun(chatId, text);
+  if (err) return send(res, err.status, { error: err.message });
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
   let clientGone = false;
   res.on('close', () => { clientGone = true; });
-  const emit = (type, data) => { if (!clientGone) res.write(`data: ${JSON.stringify({ type, data })}\n\n`); };
+  await runMessage(chatId, text, { boardId: body.boardId, emit: (type, data) => { if (!clientGone) res.write(`data: ${JSON.stringify({ type, data })}\n\n`); } });
+  if (!clientGone) res.end();
+}
+/** Avvia una risposta senza nessuno che legga lo stream (sotto-chat, ripresa dopo un rifiuto): si segue con gli eventi. */
+function startMessage(chatId, text, opts = {}) {
+  const err = cannotRun(chatId, text);
+  if (err) throw err;
+  runMessage(chatId, text, opts).catch(e => console.error(`[chat ${chatId.slice(0, 8)}]`, e.message));
+}
+
+async function runMessage(chatId, text, { boardId = null, emit = () => {}, noSplit = false } = {}) {
+  const chat = db.getChat(chatId);
   const job = { ctrl: new AbortController(), acc: '', steps: new Map(), approvals: new Map() };
   running.set(chatId, job);
   setBusy(chatId, true);
 
+  if (db.expireProposals(chatId)) broadcast('chat-split', { chatId });   // scrivere di nuovo supera la proposta di divisione
   db.addMessage(chatId, 'user', text);
   const s = db.getSettings();
   const chatPerms = perms.forChat(chat, s);
-  const extra = [chat.seed_context, chat.use_neighbor_context ? ai.neighborContext(chatId, body.boardId) : ''].filter(Boolean).join('\n\n');
+  const extra = [chat.seed_context, chat.use_neighbor_context ? ai.neighborContext(chatId, boardId) : ''].filter(Boolean).join('\n\n');
+  // Sotto-chat: il modello può proporre di dividere più richieste (non dentro una sotto-chat, e non dopo un rifiuto)
+  const canSplit = s.splitChats !== 'false' && !chat.split_from && !noSplit;
+  const filter = new split.SplitFilter((d) => { job.acc += d; emit('delta', d); broadcast('chat-delta', { chatId, d, len: job.acc.length }); });
   // Modalità Esegui: cartella di lavoro (creata al primo messaggio) e fotografia dei file, per sapere poi cosa è stato prodotto
   let dir = null, before = null;
   const meta = async () => {
@@ -356,21 +378,28 @@ async function handleMessage(req, res, chatId) {
     const out = await streamChat({
       prompt: text, sessionId: chat.sdk_session_id,
       extraSystem: extra, settings: s, signal: job.ctrl.signal,
-      task: dir ? { dir } : null, wasTask: !!chat.work_dir, perms: chatPerms,
+      task: dir ? { dir } : null, wasTask: !!chat.work_dir, perms: chatPerms, canSplit,
       onApproval: (req) => askApproval(chatId, job, req),
-      onDelta: (d) => { job.acc += d; emit('delta', d); broadcast('chat-delta', { chatId, d, len: job.acc.length }); },
+      onDelta: (d) => filter.push(d),
       onStep: (step) => { job.steps.set(step.id, step); broadcast('chat-step', { chatId, step }); },
     });
+    filter.end();
     if (job.ctrl.signal.aborted) throw new Error('Interrotto');
-    const reply = out.text || job.acc;
-    db.addMessage(chatId, 'assistant', reply || '(nessuna risposta)', 0, await meta());
+    const final = split.extractSplit(out.text || job.acc);
+    const proposal = canSplit ? (filter.found || final.split) : null;
+    let m = await meta();
+    if (proposal) m = { ...(m || {}), split: { ...proposal, state: 'proposed', original: text.slice(0, 6000) } };
+    const reply = final.text || (proposal ? (proposal.reason || '') : '');
+    const msgId = db.addMessage(chatId, 'assistant', reply || '(nessuna risposta)', 0, m);
     if (out.sessionId) db.updateChat(chatId, { sdk_session_id: out.sessionId, fork_from_session: null });
+    if (proposal) broadcast('chat-split', { chatId, messageId: msgId, split: m.split });
     emit('done', db.getChatPublic(chatId));
     chatUpdated(db.getChatPublic(chatId));
     afterReply(chatId);
   } catch (e) {
     const stopped = job.ctrl.signal.aborted;
     try {
+      filter.end();
       const m = await meta();
       if (!db.getChat(chatId)) { /* chat eliminata mentre lavorava: niente da salvare */ }
       else if (job.acc || (stopped && m)) db.addMessage(chatId, 'assistant', job.acc + (db.getSettings().uiLang === 'en' ? '\n\n_(stopped)_' : '\n\n_(interrotto)_'), 0, m);
@@ -384,9 +413,51 @@ async function handleMessage(req, res, chatId) {
     job.approvals.clear();
     running.delete(chatId);
     setBusy(chatId, false);
-    broadcast('chat-waiting', { chatId, waiting: false });
-    if (!clientGone) res.end();
+    broadcast('chat-waiting', { chatId, waiting: proposalWaiting(chatId) });
   }
+}
+const proposalWaiting = (chatId) => { try { return db.chatsWithProposal().includes(chatId); } catch { return false; } };
+
+// ---------- Divisione in sotto-chat ----------
+/** La proposta di una risposta, se è ancora da decidere. */
+function proposalOf(chatId, messageId) {
+  const msg = db.getMessage(Number(messageId));
+  if (!msg || msg.chat_id !== chatId || !msg.meta?.split) throw Object.assign(new Error('Proposta non trovata'), { status: 404 });
+  if (msg.meta.split.state !== 'proposed') throw Object.assign(new Error('Questa proposta è già stata decisa'), { status: 409 });
+  if (running.has(chatId)) throw Object.assign(new Error('Aspetta che la chat finisca la risposta in corso'), { status: 409 });
+  return msg;
+}
+/** Accetta: crea le sotto-chat (stessa modalità, sottocartelle della cartella della chat, stessi permessi) e le fa partire. */
+function acceptSplit(chatId, messageId, body) {
+  const msg = proposalOf(chatId, messageId);
+  const parent = db.getChat(chatId);
+  const parts = split.cleanParts(body.parts ?? msg.meta.split.parts);
+  if (!parts.length) throw Object.assign(new Error('Scegli almeno una parte'), { status: 400 });
+  const original = msg.meta.split.original || '';
+  const created = parts.map((p, i) => db.createChat({
+    title: p.title, parentChatId: parent.id, splitFrom: parent.id, mode: parent.mode,
+    seedContext: split.seedFor(parent, original, parts, i),
+    workDir: parent.mode === 'task' && parent.work_dir ? join(parent.work_dir, split.subFolderName(p.title, i)) : null,
+    perms: parent.perms || null,
+  }));
+  const meta = { ...msg.meta, split: { ...msg.meta.split, parts, state: 'accepted', chats: created.map(c => c.id) } };
+  db.setMessageMeta(msg.id, meta);
+  for (const c of created) chatUpdated(c);
+  broadcast('chat-split', { chatId, messageId: msg.id, split: meta.split });
+  broadcast('chat-waiting', { chatId, waiting: proposalWaiting(chatId) });
+  // ognuna parte con la sua richiesta; se una non parte le altre vanno avanti
+  created.forEach((c, i) => { try { startMessage(c.id, parts[i].prompt, { boardId: body.boardId || null }); } catch (e) { console.error('[split]', e.message); } });
+  return { chats: created.map(c => db.getChatPublic(c.id)), boards: db.boardsWithChat(chatId) };
+}
+/** Rifiuta: la chat continua da sola, con un messaggio che lo dice al modello. */
+function declineSplit(chatId, messageId, body) {
+  const msg = proposalOf(chatId, messageId);
+  const meta = { ...msg.meta, split: { ...msg.meta.split, state: 'declined' } };
+  db.setMessageMeta(msg.id, meta);
+  broadcast('chat-split', { chatId, messageId: msg.id, split: meta.split });
+  broadcast('chat-waiting', { chatId, waiting: proposalWaiting(chatId) });
+  if (body.continue !== false) startMessage(chatId, split.DECLINE_TEXT[db.getSettings().uiLang === 'en' ? 'en' : 'it'], { boardId: body.boardId || null, noSplit: true });
+  return { ok: true };
 }
 
 // ---------- Richieste di permesso (comandi, file, accessi in più, browser, domande) ----------

@@ -23,7 +23,7 @@ export function taskRoot(settings = {}) {
 export function folderName(text = '', date = new Date()) {
   const day = date.toISOString().slice(0, 10);
   let name = day;
-  for (const w of String(text).replace(/[^\p{L}\p{N}\s-]/gu, ' ').split(/\s+/).filter(Boolean).slice(0, 8)) {
+  for (const w of String(text).replace(/[^\p{L}\p{N}\s-]/gu, ' ').split(/\s+/).filter(w => w && !/^-+$/.test(w)).slice(0, 8)) {
     if ((name + ' ' + w).length > 64) break;
     name += ' ' + w;
   }

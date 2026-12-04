@@ -109,6 +109,8 @@ const panel = new ChatPanel({
   onDelete: (id) => deleteChats([id]),
   onLayout: () => board.applyView(),
   onPerms: (id) => openPermsDialog(id),
+  onSplit: (id, messageId, sp) => openSplitDialog(id, messageId, sp),
+  onOpenChat: (id) => openChatOnMap(id),
   onPreview: (chatId, path) => viewer.openFile(chatId, path),
   onPreviewContent: (src) => viewer.openContent(src),
 });
@@ -429,7 +431,7 @@ function renderChatList() {
     li.className = panel.chatId === c.id ? 'open' : '';
     li.title = c.summary || '';
     const busyText = t(c.mode === 'task' ? 'ChatGPT sta lavorando…' : 'ChatGPT sta rispondendo…');
-    const state = waitingChats.has(c.id) ? `<span class="wait-text">${t('Aspetta il tuo permesso')}</span>`
+    const state = waitingChats.has(c.id) ? `<span class="wait-text">${t('Aspetta una tua risposta')}</span>`
       : busyChats.has(c.id) ? `<span class="busy-text">${busyText}</span>` : tn(c.msg_count, '1 messaggio', '{n} messaggi');
     li.innerHTML = `<div class="thumb">${iconHTML(c)}${c.mode === 'task' ? '<i class="task-mark">›_</i>' : ''}</div><div class="t"><div></div><small>${state}</small></div>
       <button class="del" title="${t('Elimina la chat')}">🗑</button>`;
@@ -543,6 +545,87 @@ async function savePerms(body) {
     toast(body ? t('Permessi della chat salvati') : t('La chat ora segue i permessi predefiniti'));
   } catch (e) { $('perms-error').textContent = e.message; }
 }
+// ---------- Sotto-chat: la proposta di dividere il lavoro ----------
+let splitCtx = null;                  // { chatId, messageId, split } della finestra aperta
+async function openChatOnMap(chatId) {
+  if (!chats.has(chatId)) return toast(t('Questa chat non c\'è più'), { error: true });
+  const it = board.state.items.find(i => i.type === 'chat' && i.chatId === chatId);
+  if (it) board.focusItem(it.id);
+  await panel.open(chatId);
+}
+function openSplitDialog(chatId, messageId, sp) {
+  if (!sp || sp.state !== 'proposed') return;
+  if ($('split-dialog').open && splitCtx?.messageId === String(messageId)) return;
+  if (document.querySelector('dialog[open]')) return;                 // un'altra finestra è aperta: la proposta resta nella chat
+  splitCtx = { chatId, messageId: String(messageId), split: sp };
+  const c = chats.get(chatId);
+  $('split-reason').textContent = sp.reason || '';
+  $('split-reason').hidden = !sp.reason;
+  $('split-parts').innerHTML = sp.parts.map((p, i) => `<div class="sp-part"><label class="check" title="${t('Includi questa parte')}"><input type="checkbox" checked data-i="${i}"><span class="sp-n">${i + 1}</span></label>`
+    + `<div class="sp-fields"><input class="sp-t" maxlength="80" spellcheck="false"><textarea class="sp-p" rows="3"></textarea></div></div>`).join('');
+  $('split-parts').querySelectorAll('.sp-part').forEach((el, i) => { el.querySelector('.sp-t').value = sp.parts[i].title; el.querySelector('.sp-p').value = sp.parts[i].prompt; });
+  const task = c?.mode === 'task';
+  $('split-note').textContent = t('Ogni sotto-chat lavora con un contesto suo, in parallelo, ed è collegata a questa sulla mappa.')
+    + (task && c.work_dir ? ' ' + t('I file finiscono in sottocartelle di {dir}.', { dir: prettyPath(c.work_dir) }) : '')
+    + (c?.use_neighbor_context ? ' ' + t('Quando hanno finito, scrivi qui per riunire i risultati: questa chat legge i riassunti delle chat collegate.') : '');
+  $('split-error').textContent = '';
+  updateSplitCount();
+  $('split-dialog').showModal();
+}
+function updateSplitCount() {
+  const n = $('split-parts').querySelectorAll('input[type=checkbox]:checked').length;
+  $('split-title').textContent = t('Dividere il lavoro in {n} sotto-chat?', { n });
+  $('split-accept').textContent = n === 1 ? t('Apri 1 sotto-chat') : t('Dividi in {n} chat', { n });
+  $('split-accept').disabled = !n;
+}
+async function decideSplit(action) {
+  const ctx = splitCtx; if (!ctx) return;
+  const parts = [...$('split-parts').querySelectorAll('.sp-part')].filter(el => el.querySelector('input[type=checkbox]').checked)
+    .map(el => ({ title: el.querySelector('.sp-t').value.trim(), prompt: el.querySelector('.sp-p').value.trim() }));
+  if (action === 'accept' && parts.some(p => !p.prompt)) { $('split-error').textContent = t('Ogni parte scelta ha bisogno di una richiesta.'); return; }
+  $('split-accept').disabled = $('split-decline').disabled = true;
+  try {
+    await flushSave();
+    const r = await api.split(ctx.chatId, ctx.messageId, { action, parts, boardId });
+    splitCtx = null;
+    $('split-dialog').close();
+    if (action === 'accept') {
+      for (const c of r.chats) chats.set(c.id, c);
+      // le icone nascono accanto alla chat di partenza, sulla mappa in cui si trova
+      if (!board.state.items.some(i => i.type === 'chat' && i.chatId === ctx.chatId) && r.boards?.length && !r.boards.includes(boardId)) await switchBoard(r.boards[0], 1);
+      placeSubChats(ctx.chatId, r.chats);
+      toast(tn(r.chats.length, 'Ho aperto 1 sotto-chat: lavora per conto suo.', 'Ho aperto {n} sotto-chat: lavorano in parallelo.'), { ms: 5000 });
+    }
+  } catch (e) {
+    $('split-error').textContent = e.message;
+    if (/già|already/i.test(e.message)) setTimeout(() => $('split-dialog').close(), 1500);
+  } finally { $('split-accept').disabled = $('split-decline').disabled = false; updateSplitCount(); }
+}
+function placeSubChats(parentId, list) {
+  const src = board.state.items.find(i => i.type === 'chat' && i.chatId === parentId);
+  const w = src?.w || 96, gap = w + 86, n = list.length;
+  const c0 = src ? { x: src.x + w * 1.5 + 230, y: src.y + w / 2 } : board.visibleCenter();
+  const made = list.map((c, i) => board.addChatItem(c.id, { x: c0.x, y: c0.y + (i - (n - 1) / 2) * gap }, src ? { w } : {}));
+  if (src) board.mutate(() => made.forEach(it => board.addEdge(src.id, it.id, { label: t('sotto-chat'), color: 'blue' }, { record: false })));
+  board.setSelection([]); board.render(); renderChatList();
+  setTimeout(() => board.fit(true, src ? [src, ...made] : made), 80);
+}
+/** Arriva una proposta (o cambia stato): la mostro se la chat è aperta, altrimenti lo dico con un avviso. */
+function onSplitEvent({ chatId, messageId, split: sp }) {
+  if (splitCtx?.chatId === chatId && (!sp || String(messageId) === splitCtx.messageId) && sp?.state !== 'proposed' && $('split-dialog').open) { splitCtx = null; $('split-dialog').close(); }
+  if (panel.chatId === chatId && !panel.streaming) panel.reload(chatId).catch(() => {});
+  if (sp?.state !== 'proposed') return;
+  const c = chats.get(chatId), title = c?.title || t('Una chat');
+  const open = async () => { await openChatOnMap(chatId); openSplitDialog(chatId, messageId, sp); };
+  const notify = () => {
+    if (document.hasFocus() || !('Notification' in window) || Notification.permission !== 'granted') return;
+    try { const n = new Notification('chatStorm', { body: t('«{title}» propone di dividere il lavoro in {n} sotto-chat', { title, n: sp.parts.length }) }); n.onclick = () => { window.focus(); open(); }; } catch {}
+  };
+  if (panel.chatId === chatId) { setTimeout(() => openSplitDialog(chatId, messageId, sp), 250); return notify(); }
+  toast(t('«{title}» propone di dividere il lavoro in {n} sotto-chat', { title, n: sp.parts.length }), { ms: 12000, action: { label: t('Rivedi'), fn: open } });
+  notify();
+}
+
 /** Dopo aver cambiato i predefiniti: i permessi delle chat vanno riletti (quella aperta subito, le altre quando servono). */
 function refreshOpenPerms() {
   for (const c of chats.values()) delete c.perms_effective;
@@ -680,6 +763,11 @@ function wire() {
   $('allowed-list').onclick = (e) => { const d = e.target.closest('[data-del]'); if (d) { allowedRules.splice(+d.dataset.del, 1); renderAllowed(); } };
   $('perms-save').onclick = (e) => { e.preventDefault(); savePerms(readPerms($('perms-fields'))); };
   $('perms-reset').onclick = () => savePerms(null);
+  // proposta di sotto-chat
+  $('split-parts').addEventListener('change', updateSplitCount);
+  $('split-accept').onclick = (e) => { e.preventDefault(); decideSplit('accept'); };
+  $('split-decline').onclick = () => decideSplit('decline');
+  $('split-dialog').addEventListener('close', () => { splitCtx = null; });
   $('test-image').onclick = async () => {
     await api.saveSettings(readSettingsForm());
     $('test-result').innerHTML = '<span class="spin" style="display:inline-block;vertical-align:middle"></span> ' + t('genero…');
@@ -860,6 +948,7 @@ async function init() {
     if (ev.type === 'chat') chatUpdated(ev.data);
     if (ev.type === 'chat-approval') { panel.onApproval(ev.data); notifyApproval(ev.data); }
     if (ev.type === 'chat-approval-done') panel.onApprovalDone(ev.data);
+    if (ev.type === 'chat-split') onSplitEvent(ev.data);
     if (ev.type === 'chat-waiting') {
       ev.data.waiting ? waitingChats.add(ev.data.chatId) : waitingChats.delete(ev.data.chatId);
       board.render(); renderChatList();

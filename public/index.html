@@ -272,6 +272,23 @@
     </form>
   </dialog>
 
+  <!-- Proposta di dividere il lavoro in sotto-chat -->
+  <dialog id="split-dialog">
+    <form method="dialog" id="split-form">
+      <h2 id="split-title">Dividere il lavoro in sotto-chat?</h2>
+      <p class="sp-reason" id="split-reason"></p>
+      <div class="sp-parts" id="split-parts"></div>
+      <p class="sp-note" id="split-note"></p>
+      <p class="err" id="split-error"></p>
+      <div class="dialog-actions">
+        <button type="button" class="ghost" id="split-decline" title="ChatGPT fa tutto in questa chat">No, fai tutto qui</button>
+        <span class="grow"></span>
+        <button value="cancel" formnovalidate title="La proposta resta nella chat: puoi rivederla dopo">Più tardi</button>
+        <button value="accept" class="primary" id="split-accept">Dividi</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- Permessi di una chat in modalità Esegui -->
   <dialog id="perms-dialog">
     <form method="dialog" id="perms-form">
@@ -330,6 +347,7 @@
           <select name="uiLang"><option value="it">Italiano</option><option value="en">English</option></select></label>
         <label>Aggiorna il riassunto ogni N messaggi <input name="resummarizeEvery" type="number" min="2" max="50"></label>
         <label class="check"><input type="checkbox" name="webTools"> Permetti di cercare sul web nelle chat</label>
+        <label class="check"><input type="checkbox" name="splitChats"> Se scrivi più richieste insieme, ChatGPT può proporre di dividerle in sotto-chat</label>
       </fieldset>
       <fieldset>
         <legend>Esegui</legend>

@@ -77,6 +77,22 @@ function stepsHTML(steps, { live = false, thinking = null } = {}) {
   if (live && thinking) h += `<div class="thinking">${esc(thinking)}</div>`;
   return h;
 }
+/** Proposta di dividere il lavoro in sotto-chat, dentro la risposta: da rivedere, accettata, rifiutata o superata. */
+function splitHTML(sp, mid, inherited, chats) {
+  const n = sp.parts?.length || 0;
+  const ico = '<span class="sc-ico" aria-hidden="true"><i></i><i></i><i></i></span>';
+  if (sp.state === 'accepted') {
+    const chips = (sp.chats || []).map((id, i) => `<button type="button" class="sc-chip" data-open-chat="${esc(id)}">${esc(chats.get(id)?.title || sp.parts?.[i]?.title || '')}</button>`).join('');
+    return `<div class="split-card done">${'<div class="sc-h">' + ico}<b>${tn(n, 'Diviso in 1 sotto-chat', 'Diviso in {n} sotto-chat')}</b></div><div class="sc-chips">${chips}</div></div>`;
+  }
+  const list = `<ol class="sc-list">${(sp.parts || []).map(p => `<li>${esc(p.title)}</li>`).join('')}</ol>`;
+  if (sp.state === 'proposed' && !inherited) {
+    return `<div class="split-card" data-mid="${esc(mid)}"><div class="sc-h">${ico}<b>${tn(n, 'Propone 1 sotto-chat', 'Propone di dividere il lavoro in {n} sotto-chat')}</b></div>${list}`
+      + `<div class="sc-btns"><button type="button" class="primary" data-split-review>${t('Rivedi la proposta')}</button></div></div>`;
+  }
+  const note = sp.state === 'declined' ? t('Divisione rifiutata: il lavoro continua in questa chat.') : t('Proposta superata dal messaggio successivo.');
+  return `<div class="split-card off"><div class="sc-h">${ico}<b>${note}</b></div>${list}</div>`;
+}
 function filesHTML(files) {
   if (!files?.length) return '';
   return `<div class="files"><div class="files-h">${tn(files.length, '1 file prodotto', '{n} file prodotti')}</div>` + files.map(f => {
@@ -95,6 +111,7 @@ export class ChatPanel {
     this.o = o; // { getBoardId, onOpenChange(chatId|null), onFork(chatId), onDelete(chatId), toast, chats }
     this.chatId = null; this.streaming = false; this.live = null;
     this.approvals = new Map();                            // richieste di permesso in attesa per la chat aperta
+    this.splits = new Map();                               // proposte di sotto-chat nei messaggi mostrati (id messaggio → proposta)
     this.el = $('chat-panel'); this.list = $('cp-messages'); this.input = $('cp-input');
     $('cp-close').onclick = () => this.close();
     $('cp-expand').onclick = () => this.toggleFull();
@@ -117,6 +134,10 @@ export class ChatPanel {
     this.list.addEventListener('click', (e) => {
       const card = e.target.closest('.ap');
       if (card) return this.answer(card, e.target);
+      const review = e.target.closest('[data-split-review]');
+      if (review) { const mid = review.closest('[data-mid]').dataset.mid; return this.o.onSplit?.(this.chatId, mid, this.splits.get(mid)); }
+      const other = e.target.closest('[data-open-chat]');
+      if (other) { e.preventDefault(); return this.o.onOpenChat?.(other.dataset.openChat); }
       const tool = e.target.closest('.pre-tools button');
       if (tool) return this.codeTool(tool);
       const f = e.target.closest('[data-file]');
@@ -424,21 +445,24 @@ export class ChatPanel {
 
   renderMessages(msgs) {
     this.list.innerHTML = '';
+    this.splits.clear();
     if (!msgs.length) {
       this.list.innerHTML = this.isTask()
         ? `<div class="empty-chat task"><b>${t('Cosa devo fare?')}</b>${t('Descrivi il risultato che ti serve. ChatGPT fa un piano, esegue comandi e ricerche e consegna i file nella cartella della chat. Può modificare solo quella cartella.')}</div>`
         : `<div class="empty-chat"><b>${t('Da dove partiamo?')}</b>${t('Scrivi la prima idea. Dopo la risposta la chat riceve un titolo e la sua icona.')}</div>`;
       return;
     }
+    const c = this.o.chats.get(this.chatId), from = c?.split_from && this.o.chats.get(c.split_from);
+    if (from) this.list.insertAdjacentHTML('beforeend', `<div class="msg-divider split-from"><a href="#" data-open-chat="${esc(from.id)}">↳ ${t('Sotto-chat di «{title}»', { title: esc(from.title) })}</a></div>`);
     let inheritedShown = false;
     msgs.forEach((m, i) => {
       if (m.inherited && !inheritedShown) { this.list.insertAdjacentHTML('beforeend', `<div class="msg-divider">${t('— dalla chat di partenza —')}</div>`); inheritedShown = true; }
       if (inheritedShown && !m.inherited && msgs[i - 1]?.inherited) this.list.insertAdjacentHTML('beforeend', `<div class="msg-divider">${t('— nuova diramazione —')}</div>`);
-      this.addBubble(m.role, m.content, m.inherited, m.meta);
+      this.addBubble(m.role, m.content, m.inherited, m.meta, m.id);
     });
     this.list.scrollTop = this.list.scrollHeight;
   }
-  addBubble(role, content, inherited, meta) {
+  addBubble(role, content, inherited, meta, id = null) {
     const empty = this.list.querySelector('.empty-chat'); if (empty) empty.remove();
     const div = document.createElement('div');
     div.className = `msg ${role}${inherited ? ' inherited' : ''}${meta ? ' worked' : ''}`;
@@ -446,6 +470,10 @@ export class ChatPanel {
     else if (meta) {
       const steps = meta.steps?.length ? `<div class="steps">${stepsHTML(meta.steps)}</div>` : '';
       div.innerHTML = `${steps}<div class="txt">${md(content)}</div>${filesHTML(meta.files)}`;
+      if (meta.split?.parts?.length) {
+        if (id != null) this.splits.set(String(id), meta.split);
+        div.insertAdjacentHTML('beforeend', splitHTML(meta.split, id, inherited, this.o.chats));
+      }
     } else div.innerHTML = md(content);
     if (role !== 'user') this.decorateCode(div);
     this.list.appendChild(div);

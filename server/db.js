@@ -63,6 +63,7 @@ if (!chatCols.has('provider')) db.exec("ALTER TABLE chats ADD COLUMN provider TE
 if (!chatCols.has('mode')) db.exec("ALTER TABLE chats ADD COLUMN mode TEXT NOT NULL DEFAULT 'chat'");     // 'chat' | 'task'
 if (!chatCols.has('work_dir')) db.exec('ALTER TABLE chats ADD COLUMN work_dir TEXT');                     // cartella di lavoro (percorso assoluto)
 if (!chatCols.has('perms')) db.exec('ALTER TABLE chats ADD COLUMN perms TEXT');                           // permessi propri della chat (JSON) o null = predefiniti
+if (!chatCols.has('split_from')) db.exec('ALTER TABLE chats ADD COLUMN split_from TEXT');                 // sotto-chat: la chat da cui è nata dividendo il lavoro
 const msgCols = new Set(db.prepare('PRAGMA table_info(messages)').all().map(c => c.name));
 if (!msgCols.has('meta')) db.exec('ALTER TABLE messages ADD COLUMN meta TEXT');                           // JSON: { steps, files } dei task
 
@@ -89,6 +90,7 @@ export const DEFAULT_SETTINGS = {
   permDirs: '[]',                       // cartelle in più in cui i task possono scrivere (JSON)
   permBrowser: 'false',                 // i task possono usare un browser (Chrome, via Playwright MCP)
   allowedCommands: '[]',                // comandi "consentiti sempre": [{ prefix: ["npm","install"], added }]
+  splitChats: 'true',                   // il modello può proporre di dividere più richieste in sotto-chat
   language: 'italiano',                 // lingua delle risposte (segue uiLang)
   uiLang: 'it',                         // lingua dell'interfaccia: 'it' | 'en'
 };
@@ -125,6 +127,10 @@ export function listBoards() {
   return db.prepare('SELECT id, name, state, created_at, updated_at FROM boards ORDER BY created_at').all()
     .map(({ state, ...b }) => ({ ...b, chat_count: new Set(chatIdsOf(state)).size }));
 }
+/** Mappe in cui c'è l'icona di una chat. */
+export function boardsWithChat(chatId) {
+  return db.prepare('SELECT id, state FROM boards').all().filter(b => chatIdsOf(b.state).includes(chatId)).map(b => b.id);
+}
 export function getBoard(id) {
   const b = db.prepare('SELECT * FROM boards WHERE id = ?').get(id);
   if (!b) return null;
@@ -158,7 +164,7 @@ export function ensureDefaultBoard() {
 
 // ---------- Chat ----------
 const CHAT_FIELDS = `id, title, title_locked, summary, keywords, image_prompt, icon_path, icon_status, icon_error, icon_mode, badge, provider,
-  parent_chat_id, use_neighbor_context, msg_count, mode, work_dir, perms, created_at, updated_at`;
+  parent_chat_id, use_neighbor_context, msg_count, mode, work_dir, perms, split_from, created_at, updated_at`;
 
 export function listChats() {
   return db.prepare(`SELECT ${CHAT_FIELDS} FROM chats ORDER BY updated_at DESC`).all();
@@ -169,12 +175,12 @@ export function getChat(id) {
 export function getChatPublic(id) {
   return db.prepare(`SELECT ${CHAT_FIELDS} FROM chats WHERE id = ?`).get(id) || null;
 }
-export function createChat({ title, parentChatId, forkFromSession, seedContext, provider, mode } = {}) {
+export function createChat({ title, parentChatId, forkFromSession, seedContext, provider, mode, splitFrom, workDir, perms } = {}) {
   const id = newId();
-  db.prepare(`INSERT INTO chats(id, title, title_locked, parent_chat_id, fork_from_session, seed_context, provider, mode, created_at, updated_at)
-              VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+  db.prepare(`INSERT INTO chats(id, title, title_locked, parent_chat_id, fork_from_session, seed_context, provider, mode, split_from, work_dir, perms, created_at, updated_at)
+              VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(id, title || tr('Nuova chat'), title ? 1 : 0, parentChatId || null, forkFromSession || null, seedContext || null,
-      'codex', mode === 'task' ? 'task' : 'chat', now(), now());
+      'codex', mode === 'task' ? 'task' : 'chat', splitFrom || null, workDir || null, perms || null, now(), now());
   return getChatPublic(id);
 }
 const UPDATABLE = new Set(['title', 'title_locked', 'summary', 'keywords', 'image_prompt', 'icon_path', 'icon_status', 'icon_error', 'icon_mode', 'badge', 'provider',
@@ -229,10 +235,35 @@ export function getMessages(chatId) {
 }
 /** meta: per le risposte dei task, { steps, files } (i passi eseguiti e i file prodotti). */
 export function addMessage(chatId, role, content, inherited = 0, meta = null) {
-  db.prepare('INSERT INTO messages(chat_id, role, content, inherited, meta, created_at) VALUES(?, ?, ?, ?, ?, ?)')
+  const r = db.prepare('INSERT INTO messages(chat_id, role, content, inherited, meta, created_at) VALUES(?, ?, ?, ?, ?, ?)')
     .run(chatId, role, content, inherited, meta ? JSON.stringify(meta) : null, now());
   if (!inherited) db.prepare('UPDATE chats SET msg_count = msg_count + 1, updated_at = ? WHERE id = ?').run(now(), chatId);
+  return Number(r.lastInsertRowid);
+}
+export function getMessage(id) {
+  const m = db.prepare('SELECT id, chat_id, role, content, inherited, meta, created_at FROM messages WHERE id = ?').get(id);
+  return m ? { ...m, meta: parseMeta(m.meta) } : null;
+}
+export function setMessageMeta(id, meta) {
+  db.prepare('UPDATE messages SET meta = ? WHERE id = ?').run(meta ? JSON.stringify(meta) : null, id);
+}
+// ---------- Proposte di divisione in sotto-chat (meta.split di una risposta) ----------
+/** Chat con una proposta di divisione ancora da decidere. */
+export function chatsWithProposal() {
+  return db.prepare(`SELECT DISTINCT chat_id FROM messages WHERE meta LIKE '%"state":"proposed"%'`).all().map(r => r.chat_id);
+}
+/** Un nuovo messaggio dell'utente rende superate le proposte precedenti della chat. */
+export function expireProposals(chatId) {
+  const rows = db.prepare(`SELECT id, meta FROM messages WHERE chat_id = ? AND meta LIKE '%"state":"proposed"%'`).all(chatId);
+  for (const r of rows) {
+    const meta = parseMeta(r.meta);
+    if (meta?.split?.state === 'proposed') { meta.split.state = 'expired'; setMessageMeta(r.id, meta); }
+  }
+  return rows.length > 0;
 }
 export function copyMessages(fromChatId, toChatId) {
-  for (const m of getMessages(fromChatId)) addMessage(toChatId, m.role, m.content, 1, m.meta);
+  for (const m of getMessages(fromChatId)) {
+    const meta = m.meta?.split?.state === 'proposed' ? { ...m.meta, split: { ...m.meta.split, state: 'expired' } } : m.meta;
+    addMessage(toChatId, m.role, m.content, 1, meta);
+  }
 }

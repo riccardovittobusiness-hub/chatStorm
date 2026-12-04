@@ -1,6 +1,7 @@
 // Ponte verso il modello: ChatGPT tramite il Codex SDK di OpenAI (usa il login ChatGPT di Codex sul tuo computer).
 // Con --mock risponde con testo simulato: utile per provare l'interfaccia.
 import { codexStream, codexOneShot, codexAppStream, StartError } from './codex.js';
+import { SPLIT_TURN } from './split.js';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -28,9 +29,13 @@ Ora sei di nuovo in modalità brainstorming: ragiona con l'utente senza eseguire
  * Chat in streaming.
  * @returns {Promise<{text: string, sessionId: string|null}>}
  */
-export async function streamChat({ prompt, sessionId, extraSystem, settings, onDelta, onStep, onApproval, signal, task = null, wasTask = false, perms = null }) {
-  if (MOCK) return task ? mockTask(prompt, task.dir, onDelta, onStep, signal, perms, onApproval) : mockStream(prompt, extraSystem, onDelta, signal);
-  const turnSystem = task ? TASK_TURN(settings.language, task.dir) : (wasTask && sessionId ? CHAT_TURN_AFTER_TASK : '');
+export async function streamChat({ prompt, sessionId, extraSystem, settings, onDelta, onStep, onApproval, signal, task = null, wasTask = false, perms = null, canSplit = false }) {
+  if (MOCK) {
+    if (canSplit && mockWantsSplit(prompt)) return mockSplit(prompt, onDelta, signal);
+    return task ? mockTask(prompt, task.dir, onDelta, onStep, signal, perms, onApproval) : mockStream(prompt, extraSystem, onDelta, signal);
+  }
+  const turnSystem = [task ? TASK_TURN(settings.language, task.dir) : (wasTask && sessionId ? CHAT_TURN_AFTER_TASK : ''), canSplit ? SPLIT_TURN : '']
+    .filter(Boolean).join('\n\n');
   const args = { prompt, threadId: sessionId, system: BASE_SYSTEM(settings.language), turnSystem, extraSystem, onDelta, onStep, signal, settings, task, perms };
   // Con le richieste di permesso serve Codex in modalità server; se non parte, lavoro senza chiedere ma entro gli stessi limiti
   // (mai con l'accesso a tutto il Mac: lì senza conferme non si parte).
@@ -80,6 +85,22 @@ async function mockStream(prompt, extraSystem, onDelta, signal) {
     await sleep(Number(process.env.CANVAS_MOCK_DELAY || 12));
   }
   return { text, sessionId: 'mock-' + Math.random().toString(36).slice(2) };
+}
+
+/** Divisione simulata: con #dividi o con un elenco di due o più richieste, propone le sotto-chat (a pezzi, come lo streaming vero). */
+const listLines = (p) => p.split('\n').map(l => l.trim()).filter(l => /^(?:[-*•]|\d+[.)])\s+\S/.test(l)).map(l => l.replace(/^(?:[-*•]|\d+[.)])\s+/, ''));
+const mockWantsSplit = (p) => /#dividi/.test(p) || listLines(p).length >= 2;
+async function mockSplit(prompt, onDelta, signal) {
+  let items = listLines(prompt);
+  if (items.length < 2) items = ['Analisi del mercato', 'Piano di comunicazione', 'Preventivo dei costi'];
+  const parts = items.slice(0, 6).map(t => ({ titolo: t.replace(/#\w+/g, '').split(/\s+/).slice(0, 5).join(' '), richiesta: `${t.replace(/#\w+/g, '').trim()} (parte della richiesta: "${prompt.replace(/\s+/g, ' ').slice(0, 80)}")` }));
+  const block = `<dividi>${JSON.stringify({ motivo: 'Sono richieste indipendenti: in chat separate lavorano in parallelo, ognuna con il suo contesto.', parti: parts })}</dividi>`;
+  for (let i = 0; i < block.length; i += 7) {             // a pezzi piccoli, per provare il filtro
+    if (signal?.aborted) break;
+    onDelta?.(block.slice(i, i + 7));
+    await sleep(Number(process.env.CANVAS_MOCK_DELAY || 12) / 3);
+  }
+  return { text: block, sessionId: 'mock-' + Math.random().toString(36).slice(2) };
 }
 
 /** Task simulato: piano, ricerca, comandi e un file vero nella cartella di lavoro, per provare l'interfaccia. */
